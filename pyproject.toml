@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.168.1",
+    "pillow>=13.0.0",
     "torch>=2.15.0",
     "torchvision>=0.29.2",
     "transformers>=5.27.1",
@@ -25,6 +26,10 @@ torchvision = { index = "pytorch-cpu" }
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "-m 'not integration'"
+# Windows without Developer Mode cannot symlink the HF cache; harmless.
+filterwarnings = ["ignore:.*cache-system uses symlinks:UserWarning"]
+markers = ["integration: loads real model weights (downloads); run with -m integration"]
 
 [dependency-groups]
 dev = [
