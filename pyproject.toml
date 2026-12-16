@@ -1,0 +1,32 @@
+[project]
+name = "batchserve"
+version = "0.1.0"
+description = "High-throughput ML inference server with a hand-written dynamic batcher"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.168.1",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+    "transformers>=5.27.1",
+    "uvicorn[standard]>=0.57.0",
+]
+
+# CPU-only PyTorch: the default wheels pull CUDA and are 2 GB+.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
