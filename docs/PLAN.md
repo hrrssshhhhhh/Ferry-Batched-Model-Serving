@@ -115,14 +115,14 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 ### Phase 2 — The dynamic batcher, the core (week 2)
 
 - [ ] Preprocess before queueing: decode the image or tokenize the text in the request's own handler (off the event loop), then enqueue the ready tensor. Otherwise the batcher decodes every input one by one and becomes the bottleneck
-- [ ] One `asyncio.Queue` per model; each request puts `(input, future)` on it and awaits the future
-- [ ] A background loop per model: take the first request, then keep collecting until `max_batch_size` is reached OR `max_wait_ms` has passed since the first request, whichever comes first
-- [ ] Run the whole batch in ONE model call, then set each request's future with its own result
-- [ ] Run model inference off the event loop (`asyncio.to_thread` or a thread pool) so the server keeps accepting requests. Use exactly one inference thread per model, so two batches never fight over the same CPU cores
+- [x] One `asyncio.Queue` per model; each request puts `(input, future)` on it and awaits the future
+- [x] A background loop per model: take the first request, then keep collecting until `max_batch_size` is reached OR `max_wait_ms` has passed since the first request, whichever comes first
+- [x] Run the whole batch in ONE model call, then set each request's future with its own result
+- [x] Run model inference off the event loop (`asyncio.to_thread` or a thread pool) so the server keeps accepting requests. Use exactly one inference thread per model, so two batches never fight over the same CPU cores
 - [ ] DistilBERT batches: pad each batch to its longest sentence (dynamic padding, not a fixed 512), truncate input at 512 tokens, and log the padding overhead. Sorting or bucketing by length is an optional extra
-- [ ] Handle errors: one bad input fails only its own request, not the batch. Most bad inputs are rejected in preprocessing, before they reach a batch; if a whole batch call still raises, retry its requests one by one so only the bad one fails
+- [x] Handle errors: one bad input fails only its own request, not the batch. Most bad inputs are rejected in preprocessing, before they reach a batch; if a whole batch call still raises, retry its requests one by one so only the bad one fails
 - [ ] Set expectations: on CPU, batching helps less than on GPU (expect roughly 1.5–3× for ResNet-50, not 10×). A modest gain is a valid result; say why in the README
-- [ ] Unit tests: batch never exceeds max size; a lone request still returns within `max_wait_ms` + inference time; results go back to the right caller
+- [x] Unit tests: batch never exceeds max size; a lone request still returns within `max_wait_ms` + inference time; results go back to the right caller
 - [ ] Re-run Locust and compare with the baseline
 
 **Done when:** throughput is clearly higher than the baseline at 50+ users and tests pass.
