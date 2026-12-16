@@ -1,6 +1,7 @@
 """Run the Phase 1 baseline: for each model and user count, warm up 30 s (discarded), then measure 60 s.
 
-Usage: uv run python scripts/run_baseline.py [--serial-distilbert]
+Usage: uv run python scripts/run_baseline.py [--serial-distilbert] [--torch-threads N]
+Without --torch-threads: threads = server cores, writes baseline.csv; with it, writes baseline_threadsN.csv.
 Starts and stops the server itself. Server and Locust run on disjoint CPU cores.
 """
 import csv
@@ -33,8 +34,8 @@ def parse_stats(path: Path) -> dict:
             "p95_ms": float(row["95%"]), "p99_ms": float(row["99%"]), "failures": int(row["Failure Count"])}
 
 
-def start_server(cores: list[int], serial: bool):
-    env = {**os.environ, "FERRY_TORCH_THREADS": str(len(cores))}
+def start_server(cores: list[int], serial: bool, torch_threads: int):
+    env = {**os.environ, "FERRY_TORCH_THREADS": str(torch_threads)}
     env.pop("FERRY_SERIAL", None)
     if serial:
         env["FERRY_SERIAL"] = "1"
@@ -68,12 +69,14 @@ def machine() -> dict:
 def main():
     serial_distil = "--serial-distilbert" in sys.argv
     n = os.cpu_count()
+    # Default 0 = one torch thread per server core (the untuned Phase 1 baseline).
+    t = int(sys.argv[sys.argv.index("--torch-threads") + 1]) if "--torch-threads" in sys.argv else 0
     locust_cores, server_cores = [n - 2, n - 1], list(range(n - 2))
     RAW.mkdir(parents=True, exist_ok=True)
     rows = []
     plan = [("parallel", list(MODELS))] + ([("serial", ["distilbert"])] if serial_distil else [])
     for mode, models in plan:
-        server, health = start_server(server_cores, mode == "serial")
+        server, health = start_server(server_cores, mode == "serial", t or len(server_cores))
         try:
             for model in models:
                 for users in USERS:
@@ -90,7 +93,8 @@ def main():
                 p.kill()
             server.kill()
             server.wait()
-    with open(ROOT / "results" / "baseline.csv", "w", newline="") as f:
+    out = "baseline.csv" if not t else f"baseline_threads{t}.csv"
+    with open(ROOT / "results" / out, "w", newline="") as f:
         w = csv.DictWriter(f, FIELDS)
         w.writeheader()
         w.writerows(rows)
