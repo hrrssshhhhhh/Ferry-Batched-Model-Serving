@@ -1,8 +1,34 @@
-# Phase 1 baseline (naive, unbatched server)
+# Benchmark results
 
-Machine: Intel Core i5-13450HX, 16 logical cores, 15.7 GB RAM, Windows 11, CPU-only PyTorch. Server pinned to logical cores 0-13 with `FERRY_TORCH_THREADS=14`; Locust pinned to cores 14-15. Code that produced the numbers: commit b4f6eed (the CSV `commit` column); the results were committed on top of it, with no code changes in between.
-Settings: closed loop (`wait_time = constant(0)`), 1/10/50/100 users, 30 s warm-up run (stats discarded) then a 60 s measured run per point, varied inputs (50 JPEGs of 200-600 px, 200 sentences). Modes: `parallel` (default thread pool, each request its own model call) for both models; `serial` (`FERRY_SERIAL=1`, one model call at a time) for distilbert only.
-Reproduce: `uv sync && uv run python scripts/make_loadtest_data.py && uv run python scripts/run_baseline.py --serial-distilbert` (about 19 minutes; writes `results/baseline.csv`, raw Locust CSVs go to the git-ignored `results/raw/`).
+Machine: Intel Core i5-13450HX (16 logical cores), 15.7 GB RAM, Windows 11, CPU-only PyTorch, laptop on AC power, Balanced plan. Server pinned to logical cores 0-9, Locust to 10-11, nothing on 12-15 (background apps keep those busy). A 10 s preflight aborts a run if the laptop is on battery or the benchmark cores are over 15% busy. Closed-loop load (`wait_time = 0`), 30 s warm-up run discarded, then 60 s measured, 1/10/50/100 users, varied inputs (50 JPEGs, 200 sentences). Runner commit f5ffac9. One run per point, so treat differences under about 20% as noise.
 
-Results: throughput peaks at 10 users and then falls. ResNet-50 goes 13.8 req/s (1 user), 17.4 (10), 8.2 (50), 5.4 (100) with p50 latency of 65 ms, 520 ms, 5.4 s and 15 s. DistilBERT goes 41 to 75 to 41 req/s, p50 16 ms to 120 ms to 2.4 s. No requests failed; they just queue.
-Past about 10 users the parallel server does worse than at 10 because up to 40 pool threads each run a 14-thread PyTorch call on 14 cores, so threads fight for cores. Checked once afterwards (ResNet-50, 50 users, 30 s runs, same pinning, not part of the CSV): `FERRY_TORCH_THREADS=1` gave 28.1 req/s, 4 gave 11.9, 14 gave 6.9. So the 14-thread baseline numbers at 50-100 users mostly measure oversubscription, not model speed; Phase 2 (one inference thread per model, batched) is the planned fix, and any Phase 2 comparison should state its thread setting. For DistilBERT the serial mode (about 38 req/s at 10+ users) matches or beats parallel at 50-100 users, but loses at 10 users (37 vs 75) and has a much better single-user rate (63 vs 41, run-to-run noise is likely part of that). Single runs only, so treat differences under about 20% as noise.
+Lines compared (req/s / p95 in seconds):
+
+| model | users | untuned naive (10 torch threads) | tuned naive (1 thread, `baseline_threads1.csv`) | batched (batch 8, wait 5 ms, 10 threads, `batched.csv`) |
+|---|---|---|---|---|
+| resnet50 | 1 | 13.4 / 0.13 | 10.2 / 0.11 | 10.6 / 0.15 |
+| resnet50 | 10 | 12.4 / 1.10 | 30.5 / 0.53 | 16.4 / 0.87 |
+| resnet50 | 50 | 5.9 / 12.0 | 18.9 / 3.70 | 17.0 / 3.70 |
+| resnet50 | 100 | 5.3 / 27.0 | 17.8 / 7.10 | 17.1 / 7.00 |
+| distilbert | 1 | 65.8 / 0.02 | 32.3 / 0.05 | 35.8 / 0.04 |
+| distilbert | 10 | 71.7 / 0.22 | 93.5 / 0.15 | 140.3 / 0.09 |
+| distilbert | 50 | 43.4 / 1.40 | 80.9 / 0.78 | 144.4 / 0.42 |
+| distilbert | 100 | 42.7 / 2.80 | 78.5 / 1.50 | 141.3 / 0.81 |
+
+Batched vs tuned naive: DistilBERT 1.79x at 50 users and 1.80x at 100 users. ResNet-50 0.90x at 50 and 0.96x at 100, so no gain.
+
+Why: the tuned naive server (one torch thread per request, many requests in parallel) already keeps all cores busy, which is also why the untuned 10-thread line is the one that collapses (oversubscribed). Batching can only win by making each core do more useful work per call. For DistilBERT it does: short sentences make small matrix multiplies that run faster together, and the p95 latency halves. For ResNet-50 on CPU a convolution on one image already fills a core, so a batch of 8 costs about 8x a single image and there is nothing to amortise. This is the expected CPU result (roughly 1.5-3x for ResNet-50 was the hope; GPUs would gain far more). Honest caveat: ResNet batched is not better than tuned naive in this run, and it is worse at 10 users (16 vs 31 req/s) because it waits for the batch window and one inference thread serves everyone.
+
+Settings probe (ResNet-50, 50 users, one run each, same machine state): batch 16 / wait 10 ms gave 24.8 req/s (p95 2.6 s) and batch 4 / wait 5 ms gave 24.6 req/s (p95 2.2 s), both above the 17.0 of batch 8 / wait 5 ms and above tuned naive (18.9). Two different settings landing on the same number suggests the 17.0 was a slow run, so the ResNet comparison is within run-to-run noise and the true ResNet gain, if any, is small. A repeat of the main run would be needed to say more.
+
+`baseline.csv` (untuned naive) was re-recorded on AC with 10 torch threads (= server cores) and replaces the Phase 1 file, which was probably recorded on battery or busy cores. CPU usage was not recorded; expect batched mode to use fewer total cycles per request only where it wins on throughput.
+
+Reproduce (about 40 minutes, laptop on AC, close other apps):
+```
+uv run python scripts/make_loadtest_data.py
+C="--server-cores 0-9 --locust-cores 10-11"
+uv run python scripts/run_baseline.py $C --torch-threads 1 --out baseline_threads1.csv
+uv run python scripts/run_baseline.py $C --torch-threads 10 --out baseline.csv
+uv run python scripts/run_baseline.py $C --mode batched --torch-threads 10
+```
+The `mode` column is naive-server concurrency (`parallel`); `server_mode` is read from `/health` and says naive or batched.

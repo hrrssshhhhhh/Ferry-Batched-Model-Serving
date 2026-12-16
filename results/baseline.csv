@@ -1,13 +1,9 @@
-model,users,mode,req_per_s,p50_ms,p95_ms,p99_ms,failures,torch_threads,server_cores,locust_cores,cpu_model,logical_cores,ram_gb,commit
-resnet50,1,parallel,13.76,65.0,120.0,190.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-resnet50,10,parallel,17.39,520.0,970.0,1200.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-resnet50,50,parallel,8.17,5400.0,8300.0,9000.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-resnet50,100,parallel,5.35,15000.0,26000.0,27000.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-distilbert,1,parallel,41.41,16.0,57.0,170.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-distilbert,10,parallel,75.42,120.0,200.0,350.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-distilbert,50,parallel,40.62,1200.0,1700.0,2000.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-distilbert,100,parallel,41.14,2400.0,2900.0,3000.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-distilbert,1,serial,62.88,14.0,23.0,36.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-distilbert,10,serial,36.67,240.0,410.0,650.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-distilbert,50,serial,38.38,1300.0,1500.0,1900.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
-distilbert,100,serial,38.04,2600.0,3000.0,3200.0,0,14,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]","[14, 15]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,b4f6eed
+model,users,mode,req_per_s,p50_ms,p95_ms,p99_ms,failures,torch_threads,server_cores,locust_cores,cpu_model,logical_cores,ram_gb,commit,power_plugged,server_mode,max_batch_size,max_wait_ms
+resnet50,1,parallel,13.36,66.0,130.0,160.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,f5ffac9,True,naive,,
+resnet50,10,parallel,12.38,780.0,1100.0,1300.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,f5ffac9,True,naive,,
+resnet50,50,parallel,5.89,7600.0,12000.0,12708.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,f5ffac9,True,naive,,
+resnet50,100,parallel,5.28,16000.0,27000.0,27000.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,f5ffac9,True,naive,,
+distilbert,1,parallel,65.79,14.0,22.0,30.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,f5ffac9,True,naive,,
+distilbert,10,parallel,71.66,130.0,220.0,270.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,f5ffac9,True,naive,,
+distilbert,50,parallel,43.42,1100.0,1400.0,1600.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,f5ffac9,True,naive,,
+distilbert,100,parallel,42.72,2300.0,2800.0,3100.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,f5ffac9,True,naive,,
