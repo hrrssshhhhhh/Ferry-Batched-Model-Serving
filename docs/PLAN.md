@@ -121,11 +121,13 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 - [x] Run model inference off the event loop (`asyncio.to_thread` or a thread pool) so the server keeps accepting requests. Use exactly one inference thread per model, so two batches never fight over the same CPU cores
 - [x] DistilBERT batches: pad each batch to its longest sentence (dynamic padding, not a fixed 512), truncate input at 512 tokens, and log the padding overhead. Sorting or bucketing by length is an optional extra
 - [x] Handle errors: one bad input fails only its own request, not the batch. Most bad inputs are rejected in preprocessing, before they reach a batch; if a whole batch call still raises, retry its requests one by one so only the bad one fails
-- [ ] Set expectations: on CPU, batching helps less than on GPU (expect roughly 1.5–3× for ResNet-50, not 10×). A modest gain is a valid result; say why in the README
+- [x] Set expectations: on CPU, batching helps less than on GPU (expect roughly 1.5–3× for ResNet-50, not 10×). A modest gain is a valid result; say why in the README
 - [x] Unit tests: batch never exceeds max size; a lone request still returns within `max_wait_ms` + inference time; results go back to the right caller
-- [ ] Re-run Locust and compare with the baseline
+- [x] Re-run Locust and compare with the baseline
 
 **Done when:** throughput is clearly higher than the baseline at 50+ users and tests pass.
+
+**Status (Dec 16, 2026):** tests pass (39). At 50 users vs the tuned unbatched server (1 torch thread per request), repeated runs: DistilBERT batched ≈1.25× faster (140 vs 112 req/s); ResNet-50 batched ≈0.79× (22.5 vs 28.5 req/s). On this CPU, ten single-thread ResNet requests already keep every core busy, so one batched call cannot beat them. Done-when is met modestly for DistilBERT and not met for ResNet-50; details in `results/README.md`.
 
 ### Phase 3 — Reliability: backpressure, timeouts, cache (week 3)
 
