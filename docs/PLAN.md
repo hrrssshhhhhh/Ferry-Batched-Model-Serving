@@ -103,9 +103,9 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 
 - [x] Write a Model interface: `load()`, `preprocess(inputs)`, `predict(batch)`, `postprocess(outputs)`
 - [x] Implement it for ResNet-50 (image in, top-5 labels out) and DistilBERT SST-2 (text in, positive/negative out)
-- [ ] FastAPI endpoint `POST /predict/{model}` with no batching (the naive baseline). Be exact about what "naive" means: a plain `def` route runs in FastAPI's thread pool (about 40 threads), so requests run in parallel, each with its own model call. That parallel-unbatched server is the baseline for Experiment 1, because it is the fair comparison. Optionally add a one-at-a-time variant (a lock around the model call) as a second reference line
-- [ ] Set `torch.set_num_threads` explicitly and record the value; thread settings change every number you measure on CPU
-- [ ] `GET /health` endpoint
+- [x] FastAPI endpoint `POST /predict/{model}` with no batching (the naive baseline). Be exact about what "naive" means: a plain `def` route runs in FastAPI's thread pool (about 40 threads), so requests run in parallel, each with its own model call. That parallel-unbatched server is the baseline for Experiment 1, because it is the fair comparison. Optionally add a one-at-a-time variant (a lock around the model call) as a second reference line
+- [x] Set `torch.set_num_threads` explicitly and record the value; thread settings change every number you measure on CPU
+- [x] `GET /health` endpoint
 - [ ] Locust script: N users sending images/text; record req/s and p50/p95/p99 latency at 1, 10, 50, 100 users. Send varied inputs (a folder of images, a list of sentences) rather than one file repeated
 - [ ] Keep Locust from stealing the server's CPU: run it with `--processes` on separate cores (or from a second machine), and record which cores each side used
 - [ ] Save results to `results/baseline.csv`
