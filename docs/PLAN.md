@@ -93,9 +93,9 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 
 ### Phase 0 — Setup (2 days)
 
-- [ ] Install Python 3.12, uv, Docker Desktop, Git; create the GitHub repo `Ferry-Batched-Model-Serving` with the folder layout from the Architecture section
-- [ ] `uv init`, add FastAPI, Uvicorn, PyTorch (CPU build), torchvision, transformers, pytest. Get the CPU build by pointing `torch` and `torchvision` at the `pytorch-cpu` index under `[tool.uv.sources]` in `pyproject.toml`; the default build is 2 GB+ and bloats the Docker image later
-- [ ] Write a one-paragraph README stating the goal and the planned experiments
+- [x] Install Python 3.12, uv, Git (Docker Desktop deferred to Phase 5); create the GitHub repo `Ferry-Batched-Model-Serving` with the folder layout from the Architecture section
+- [x] `uv init`, add FastAPI, Uvicorn, PyTorch (CPU build), torchvision, transformers, pytest. Get the CPU build by pointing `torch` and `torchvision` at the `pytorch-cpu` index under `[tool.uv.sources]` in `pyproject.toml`; the default build is 2 GB+ and bloats the Docker image later
+- [x] Write a one-paragraph README stating the goal and the planned experiments
 
 **Done when:** `uv run pytest` passes on an empty test, and the repo is public.
 
