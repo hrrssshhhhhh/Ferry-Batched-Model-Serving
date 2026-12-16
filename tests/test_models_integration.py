@@ -41,3 +41,27 @@ def test_distilbert_batch_matches_single(bert):
     for s, b in zip(singles, batched):
         assert s["label"] == b["label"]
         assert s["score"] == pytest.approx(b["score"], abs=1e-4)
+
+
+def test_batched_server_matches_naive_for_distilbert(monkeypatch, bert):
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    texts = ["Great.", "I loved this movie, it was wonderful and moving " * 3, "This was a terrible, boring film."]
+    monkeypatch.setenv("FERRY_MODE", "batched")
+    monkeypatch.setenv("FERRY_MAX_WAIT_MS", "200")
+    got = {}
+    with TestClient(create_app({"distilbert": bert})) as c:
+
+        def hit(t):
+            got[t] = c.post("/predict/distilbert", json={"text": t}).json()
+
+        ts = [threading.Thread(target=hit, args=(t,)) for t in texts]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+    for t in texts:
+        assert got[t]["result"]["label"] == bert.run(t)["label"]
+        assert got[t]["result"]["score"] == pytest.approx(bert.run(t)["score"], abs=1e-4)

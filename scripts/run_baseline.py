@@ -36,6 +36,7 @@ def parse_stats(path: Path) -> dict:
 
 def start_server(cores: list[int], serial: bool, torch_threads: int):
     env = {**os.environ, "FERRY_TORCH_THREADS": str(torch_threads)}
+    env["FERRY_MODE"] = "naive"  # the baseline is the unbatched server
     env.pop("FERRY_SERIAL", None)
     if serial:
         env["FERRY_SERIAL"] = "1"

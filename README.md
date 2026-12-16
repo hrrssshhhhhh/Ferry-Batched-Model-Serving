@@ -23,4 +23,6 @@ curl -H "Content-Type: application/json" -d '{"text": "I loved this movie"}' loc
 curl localhost:8000/health
 ```
 
-Set `FERRY_SERIAL=1` to run one model call at a time, and `FERRY_TORCH_THREADS=N` to fix PyTorch's thread count.
+`FERRY_MODE=batched` (default) groups concurrent requests into one model call; `FERRY_MODE=naive` runs one call per request. Batched mode tunes with `FERRY_MAX_BATCH_SIZE` (default 8) and `FERRY_MAX_WAIT_MS` (default 5). Run batched with `FERRY_TORCH_THREADS` = server cores (one inference thread uses them all) and naive with `FERRY_TORCH_THREADS=1`.
+
+Set `FERRY_SERIAL=1` (naive mode) to run one model call at a time, and `FERRY_TORCH_THREADS=N` to fix PyTorch's thread count.

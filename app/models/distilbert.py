@@ -1,7 +1,11 @@
+import logging
+
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from app.models.base import Model
+
+log = logging.getLogger(__name__)
 
 MODEL_ID = "distilbert/distilbert-base-uncased-finetuned-sst-2-english"
 
@@ -26,6 +30,8 @@ class DistilBert(Model):
     def predict(self, batch: list[list[int]]) -> torch.Tensor:
         # Pad to the longest item in this batch only (dynamic padding).
         padded = self.tokenizer.pad({"input_ids": batch}, return_tensors="pt")
+        mask = padded["attention_mask"]
+        log.debug("batch=%d padded_token_fraction=%.3f", len(batch), 1 - mask.sum().item() / mask.numel())
         with torch.inference_mode():
             return self.model(**padded).logits
 
