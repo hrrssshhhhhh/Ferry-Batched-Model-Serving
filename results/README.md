@@ -1,0 +1,8 @@
+# Phase 1 baseline (naive, unbatched server)
+
+Machine: Intel Core i5-13450HX, 16 logical cores, 15.7 GB RAM, Windows 11, CPU-only PyTorch. Server pinned to logical cores 0-13 with `FERRY_TORCH_THREADS=14`; Locust pinned to cores 14-15. Code commit b4f6eed.
+Settings: closed loop (`wait_time = constant(0)`), 1/10/50/100 users, 30 s warm-up run (stats discarded) then a 60 s measured run per point, varied inputs (50 JPEGs of 200-600 px, 200 sentences). Modes: `parallel` (default thread pool, each request its own model call) for both models; `serial` (`FERRY_SERIAL=1`, one model call at a time) for distilbert only.
+Reproduce: `uv sync && uv run python scripts/make_loadtest_data.py && uv run python scripts/run_baseline.py --serial-distilbert` (about 19 minutes; writes `results/baseline.csv`, raw Locust CSVs go to the git-ignored `results/raw/`).
+
+Results: throughput peaks at 10 users and then falls. ResNet-50 goes 13.8 req/s (1 user), 17.4 (10), 8.2 (50), 5.4 (100) with p50 latency of 65 ms, 520 ms, 5.4 s and 15 s. DistilBERT goes 41 to 75 to 41 req/s, p50 16 ms to 120 ms to 2.4 s. No requests failed; they just queue.
+Past about 10 users the parallel server does worse than at 10 because 40 pool threads each run a 14-thread PyTorch call on 14 cores, so threads fight for cores. This is the oversubscription Phase 2 batching should fix. For DistilBERT the serial mode (about 38 req/s at 10+ users) matches or beats parallel at 50-100 users, but loses at 10 users (37 vs 75) and has a much better single-user rate (63 vs 41, run-to-run noise is likely part of that). Single runs only, so treat differences under about 20% as noise.
