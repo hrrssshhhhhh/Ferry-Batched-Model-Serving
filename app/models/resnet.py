@@ -9,6 +9,7 @@ from app.models.base import Model
 
 class ResNet50(Model):
     name = "resnet50"
+    input_kind = "file"
 
     def __init__(self):
         self.weights = ResNet50_Weights.DEFAULT
@@ -21,7 +22,7 @@ class ResNet50(Model):
     def preprocess(self, raw: bytes) -> torch.Tensor:
         try:
             img = Image.open(io.BytesIO(raw)).convert("RGB")
-        except (UnidentifiedImageError, OSError):
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
             raise ValueError("invalid image") from None
         return self.transform(img)
 

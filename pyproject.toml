@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.168.1",
     "pillow>=13.0.0",
+    "python-multipart>=0.0.34",
     "torch>=2.15.0",
     "torchvision>=0.29.2",
     "transformers>=5.27.1",
@@ -33,5 +34,6 @@ markers = ["integration: loads real model weights (downloads); run with -m integ
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.2.0",
 ]

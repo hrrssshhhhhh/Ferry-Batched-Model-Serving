@@ -14,6 +14,7 @@ def configure_torch_threads() -> int:
 
 class Model(ABC):
     name: str
+    input_kind: str  # "file" (multipart upload) or "text" (JSON {"text": ...})
 
     @abstractmethod
     def load(self) -> None:

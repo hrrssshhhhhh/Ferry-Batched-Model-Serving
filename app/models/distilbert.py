@@ -8,6 +8,7 @@ MODEL_ID = "distilbert/distilbert-base-uncased-finetuned-sst-2-english"
 
 class DistilBert(Model):
     name = "distilbert"
+    input_kind = "text"
 
     def __init__(self):
         self.tokenizer = None

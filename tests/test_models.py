@@ -1,4 +1,7 @@
+import io
+
 import pytest
+from PIL import Image
 
 from app.models.base import configure_torch_threads
 from app.models.distilbert import DistilBert
@@ -25,6 +28,14 @@ def test_preprocess_error_is_value_error():
 def test_resnet_rejects_garbage_bytes():
     with pytest.raises(ValueError, match="invalid image"):
         ResNet50().preprocess(b"not an image")
+
+
+def test_resnet_rejects_decompression_bomb(monkeypatch):
+    buf = io.BytesIO()
+    Image.new("RGB", (10, 10)).save(buf, "PNG")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1)  # bomb error fires at 2x this
+    with pytest.raises(ValueError, match="invalid image"):
+        ResNet50().preprocess(buf.getvalue())
 
 
 @pytest.mark.parametrize("text", ["", "   \n\t"])

@@ -10,3 +10,17 @@ Status: Phase 0 (setup). Full plan: [docs/PLAN.md](docs/PLAN.md).
 uv sync
 uv run pytest
 ```
+
+Start the server (loads both models at startup):
+
+```bash
+uv run uvicorn app.main:app --port 8000
+```
+
+```bash
+curl -F "file=@cat.jpg" localhost:8000/predict/resnet50
+curl -H "Content-Type: application/json" -d '{"text": "I loved this movie"}' localhost:8000/predict/distilbert
+curl localhost:8000/health
+```
+
+Set `FERRY_SERIAL=1` to run one model call at a time, and `FERRY_TORCH_THREADS=N` to fix PyTorch's thread count.
