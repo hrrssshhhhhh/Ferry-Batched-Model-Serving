@@ -1,0 +1,118 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
+from app.models.base import Model
+
+
+class BatcherStopped(Exception):
+    """Raised to callers whose request was still waiting when the batcher stopped."""
+
+
+class Batcher:
+    """Dynamic batcher for ONE model: groups concurrent requests into one model call.
+
+    A batch closes when it holds `max_batch_size` items or `max_wait_ms` has passed since its
+    first item, whichever comes first. One worker thread runs the model, so batches never overlap.
+    """
+
+    def __init__(self, model: Model, max_batch_size: int, max_wait_ms: float):
+        self.model = model
+        self.max_batch_size = max_batch_size
+        self.max_wait = max_wait_ms / 1000
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"infer-{model.name}")
+        self._queue: asyncio.Queue | None = None
+        self._task: asyncio.Task | None = None
+        self._inflight: asyncio.Task | None = None  # the one batch currently executing
+        self._stopped = False
+
+    def start(self) -> None:
+        self._queue = asyncio.Queue()
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        """Stop collecting. A batch already executing finishes and its callers get results;
+        everything not yet executing fails with BatcherStopped."""
+        self._stopped = True
+        if self._task is None:
+            return
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+        if self._inflight is not None:
+            await self._inflight
+        while not self._queue.empty():
+            self._fail([self._queue.get_nowait()])
+        self._pool.shutdown(wait=True)
+
+    async def submit(self, item) -> tuple[dict, int]:
+        """Queue one already-preprocessed item; return `(result, batch_size)` where result is its
+        postprocessed dict and batch_size is how many items shared its model call.
+        Raises the item's own exception if it failed, or BatcherStopped."""
+        if self._stopped or self._queue is None:
+            raise BatcherStopped("batcher is not running")
+        fut = asyncio.get_running_loop().create_future()
+        self._queue.put_nowait((item, fut))
+        return await fut
+
+    @staticmethod
+    def _fail(entries) -> None:
+        for _, fut in entries:
+            if not fut.done():
+                fut.set_exception(BatcherStopped("batcher stopped before the request ran"))
+
+    async def _loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        batch: list = []
+        try:
+            while True:
+                batch = [await self._queue.get()]
+                deadline = loop.time() + self.max_wait
+                while len(batch) < self.max_batch_size:
+                    remaining = deadline - loop.time()
+                    try:
+                        if remaining <= 0:  # also covers max_wait_ms=0: take only what is already queued
+                            batch.append(self._queue.get_nowait())
+                        else:
+                            batch.append(await asyncio.wait_for(self._queue.get(), remaining))
+                    except (asyncio.QueueEmpty, TimeoutError):
+                        break
+                live = [e for e in batch if not e[1].done()]  # skip callers that gave up
+                if live:
+                    # Collecting overlapped with the previous batch running; wait for it before dispatching.
+                    if self._inflight is not None:
+                        await asyncio.shield(self._inflight)  # shield: cancelling us must not cancel the batch
+                    self._inflight = asyncio.create_task(self._execute(live))
+                batch = []
+        except asyncio.CancelledError:
+            self._fail(batch)  # collected but never dispatched
+            raise
+
+    def _run_batch(self, items: list) -> list[dict]:
+        results = self.model.postprocess(self.model.predict(items))
+        if len(results) != len(items):
+            raise RuntimeError(f"model returned {len(results)} results for {len(items)} items")
+        return results
+
+    async def _execute(self, live: list) -> None:
+        """Never raises: every future in `live` ends up with a result or an exception."""
+        loop = asyncio.get_running_loop()
+        items = [item for item, _ in live]
+        try:
+            results = await loop.run_in_executor(self._pool, self._run_batch, items)
+            outcomes = [(r, len(live)) for r in results]
+        except Exception as batch_error:
+            if len(live) == 1:
+                outcomes = [batch_error]
+            else:  # find the bad item by running each alone
+                outcomes = []
+                for item in items:
+                    try:
+                        outcomes.append(((await loop.run_in_executor(self._pool, self._run_batch, [item]))[0], 1))
+                    except Exception as e:
+                        outcomes.append(e)
+        for (_, fut), out in zip(live, outcomes):
+            if fut.done():
+                continue
+            if isinstance(out, Exception):
+                fut.set_exception(out)
+            else:
+                fut.set_result(out)
