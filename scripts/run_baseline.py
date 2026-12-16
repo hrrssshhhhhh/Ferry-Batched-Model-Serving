@@ -1,7 +1,7 @@
-"""Run the Phase 1 baseline: for each model and user count, warm up 30 s (discarded), then measure 60 s.
+"""Run the load-test benchmark (naive baselines and batched): for each model and user count, warm up 30 s (discarded), then measure 60 s.
 
 Usage: uv run python scripts/run_baseline.py [--mode naive|batched] [--torch-threads N] [--out FILE]
-         [--server-cores 0-9] [--locust-cores 10-11] [--serial-distilbert]
+         [--server-cores 0-9] [--locust-cores 10-11] [--serial-distilbert] [--models resnet50,distilbert] [--users 1,10]
 Defaults: naive, threads = server cores. Output (in results/): batched.csv for batched, baseline.csv for naive,
 baseline_threadsN.csv for naive with --torch-threads N, unless --out is given.
 Starts and stops the server itself. Server and Locust run on disjoint CPU cores. A 10 s preflight aborts
@@ -99,12 +99,14 @@ def main():
     plugged = preflight(server_cores + locust_cores)
     RAW.mkdir(parents=True, exist_ok=True)
     rows = []
-    plan = [("parallel", list(MODELS))] + ([("serial", ["distilbert"])] if serial_distil else [])
+    models_sel = arg("--models", ",".join(MODELS)).split(",")
+    users_sel = [int(u) for u in arg("--users", ",".join(map(str, USERS))).split(",")]
+    plan = [("parallel", models_sel)] + ([("serial", ["distilbert"])] if serial_distil else [])
     for mode, models in plan:
         server, health = start_server(server_cores, mode == "serial", t or len(server_cores), server_mode)
         try:
             for model in models:
-                for users in USERS:
+                for users in users_sel:
                     tag = f"{mode}_{model}_{users}"
                     locust(MODELS[model], users, WARMUP_S, RAW / f"warmup_{tag}", locust_cores)
                     locust(MODELS[model], users, MEASURE_S, RAW / tag, locust_cores)

@@ -2,7 +2,7 @@
 
 A model-serving server built from scratch in Python. It takes requests from many users at once, groups them into batches with a hand-written dynamic batcher (size-or-timeout, modelled on Triton and Ray Serve), runs them through ResNet-50 and DistilBERT SST-2, and stays up under overload by returning 429 instead of queueing forever. Planned experiments measure what each design choice buys: batching vs no batching, best batch size, the latency cost of waiting, backpressure under 2× overload, and PyTorch vs ONNX Runtime vs INT8.
 
-Status: Phase 2 done (dynamic batcher). Headline: batching serves DistilBERT 1.8x faster than a fairly tuned unbatched server at 50-100 users; ResNet-50 on CPU shows no clear gain ([results](results/README.md)). Full plan: [docs/PLAN.md](docs/PLAN.md).
+Status: Phase 2 done (dynamic batcher). Headline (repeated runs at 50 users): batching serves DistilBERT about 1.25x faster than a tuned unbatched server (140 vs 112 req/s); ResNet-50 on CPU is about 0.8x, i.e. slower, so no gain ([results](results/README.md)). Full plan: [docs/PLAN.md](docs/PLAN.md).
 
 ## Run locally
 

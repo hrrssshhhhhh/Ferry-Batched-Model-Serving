@@ -1,0 +1,11 @@
+model,run,server_mode,torch_threads,max_batch_size,max_wait_ms,req_per_s,p95_ms,failures,power_plugged,commit
+resnet50,1,naive,1,,,28.33,2300.0,0,True,0fc5d69
+resnet50,2,naive,1,,,28.46,2300.0,0,True,0fc5d69
+resnet50,3,naive,1,,,28.46,2300.0,0,True,0fc5d69
+resnet50,1,batched,10,8,5.0,22.5,2500.0,0,True,0fc5d69
+resnet50,2,batched,10,8,5.0,21.97,2600.0,0,True,0fc5d69
+resnet50,3,batched,10,8,5.0,23.63,2400.0,0,True,0fc5d69
+distilbert,1,naive,1,,,111.07,530.0,0,True,0fc5d69
+distilbert,2,naive,1,,,113.63,520.0,0,True,0fc5d69
+distilbert,1,batched,10,8,5.0,143.0,430.0,0,True,0fc5d69
+distilbert,2,batched,10,8,5.0,137.9,460.0,0,True,0fc5d69
