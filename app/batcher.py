@@ -49,13 +49,14 @@ class Batcher:
         Raises the item's own exception if it failed, or BatcherStopped."""
         if self._stopped or self._queue is None:
             raise BatcherStopped("batcher is not running")
-        fut = asyncio.get_running_loop().create_future()
-        self._queue.put_nowait((item, fut))
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._queue.put_nowait((item, fut, loop.time()))
         return await fut
 
     @staticmethod
     def _fail(entries) -> None:
-        for _, fut in entries:
+        for _, fut, _ in entries:
             if not fut.done():
                 fut.set_exception(BatcherStopped("batcher stopped before the request ran"))
 
@@ -65,7 +66,7 @@ class Batcher:
         try:
             while True:
                 batch = [await self._queue.get()]
-                deadline = loop.time() + self.max_wait
+                deadline = batch[0][2] + self.max_wait  # from the first item's arrival, not from when we picked it up
                 while len(batch) < self.max_batch_size:
                     remaining = deadline - loop.time()
                     try:
@@ -75,11 +76,15 @@ class Batcher:
                             batch.append(await asyncio.wait_for(self._queue.get(), remaining))
                     except (asyncio.QueueEmpty, TimeoutError):
                         break
+                # Collecting overlapped with the previous batch running; wait for it before dispatching.
+                if self._inflight is not None:
+                    await asyncio.shield(self._inflight)  # shield: cancelling us must not cancel the batch
+                    # The model is free now: top up with whatever arrived while it was busy, so a saturated
+                    # server runs full batches instead of whatever the short wait window caught.
+                    while len(batch) < self.max_batch_size and not self._queue.empty():
+                        batch.append(self._queue.get_nowait())
                 live = [e for e in batch if not e[1].done()]  # skip callers that gave up
                 if live:
-                    # Collecting overlapped with the previous batch running; wait for it before dispatching.
-                    if self._inflight is not None:
-                        await asyncio.shield(self._inflight)  # shield: cancelling us must not cancel the batch
                     self._inflight = asyncio.create_task(self._execute(live))
                 batch = []
         except asyncio.CancelledError:
@@ -95,7 +100,7 @@ class Batcher:
     async def _execute(self, live: list) -> None:
         """Never raises: every future in `live` ends up with a result or an exception."""
         loop = asyncio.get_running_loop()
-        items = [item for item, _ in live]
+        items = [e[0] for e in live]
         try:
             results = await loop.run_in_executor(self._pool, self._run_batch, items)
             outcomes = [(r, len(live)) for r in results]
@@ -109,7 +114,7 @@ class Batcher:
                         outcomes.append(((await loop.run_in_executor(self._pool, self._run_batch, [item]))[0], 1))
                     except Exception as e:
                         outcomes.append(e)
-        for (_, fut), out in zip(live, outcomes):
+        for (_, fut, _), out in zip(live, outcomes):
             if fut.done():
                 continue
             if isinstance(out, Exception):

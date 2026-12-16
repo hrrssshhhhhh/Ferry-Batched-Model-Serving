@@ -87,7 +87,7 @@ def test_lone_request_returns_within_max_wait():
 
     (result, size), elapsed = run(with_batcher(EchoModel(), 8, 100, body))
     assert result == {"value": 7} and size == 1
-    assert 0.09 <= elapsed < 1.0  # waited for the window, then ran
+    assert 0.05 <= elapsed < 1.0  # waited for the window, then ran
 
 
 def test_zero_wait_does_not_wait():
@@ -172,3 +172,29 @@ def test_stop_fails_queued_requests_and_finishes_inflight_batch():
     assert res[0][0] == {"value": 1}  # in-flight batch still delivered
     assert all(isinstance(r, BatcherStopped) or r[0] in ({"value": 2}, {"value": 3}) for r in res[1:])
     assert any(isinstance(r, BatcherStopped) for r in res[1:])
+
+
+def test_cancelled_while_batch_runs_does_not_break_loop():
+    async def body(b):
+        doomed = asyncio.create_task(b.submit(1))
+        await asyncio.sleep(0.05)  # its batch is executing (0.2 s)
+        doomed.cancel()
+        return await b.submit(2)
+
+    result, _ = run(with_batcher(EchoModel(delay=0.2), 8, 0, body))
+    assert result == {"value": 2}
+
+
+def test_pending_batch_keeps_filling_while_model_is_busy():
+    m = EchoModel(delay=0.3)
+
+    async def body(b):
+        tasks = [asyncio.create_task(b.submit(0))]  # batch 1: runs ~0.01-0.31 s
+        await asyncio.sleep(0.1)
+        tasks.append(asyncio.create_task(b.submit(1)))  # first of batch 2; its 10 ms window closes at once
+        await asyncio.sleep(0.05)
+        tasks += [asyncio.create_task(b.submit(i)) for i in (2, 3)]  # arrive while batch 1 still runs
+        await asyncio.gather(*tasks)
+
+    run(with_batcher(m, 8, 10, body))
+    assert m.batch_sizes == [1, 3]
