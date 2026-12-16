@@ -24,3 +24,6 @@ results/raw/
 Thumbs.db
 .vscode/
 .idea/
+
+# Generated load-test images (scripts/make_loadtest_data.py)
+loadtest/data/*.jpg
