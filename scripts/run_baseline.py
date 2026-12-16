@@ -1,8 +1,11 @@
 """Run the Phase 1 baseline: for each model and user count, warm up 30 s (discarded), then measure 60 s.
 
-Usage: uv run python scripts/run_baseline.py [--serial-distilbert] [--torch-threads N]
-Without --torch-threads: threads = server cores, writes baseline.csv; with it, writes baseline_threadsN.csv.
-Starts and stops the server itself. Server and Locust run on disjoint CPU cores.
+Usage: uv run python scripts/run_baseline.py [--mode naive|batched] [--torch-threads N] [--out FILE]
+         [--server-cores 0-9] [--locust-cores 10-11] [--serial-distilbert]
+Defaults: naive, threads = server cores. Output (in results/): batched.csv for batched, baseline.csv for naive,
+baseline_threadsN.csv for naive with --torch-threads N, unless --out is given.
+Starts and stops the server itself. Server and Locust run on disjoint CPU cores. A 10 s preflight aborts
+the run if the laptop is on battery or the benchmark cores are busy.
 """
 import csv
 import json
@@ -23,7 +26,8 @@ MODELS = {"resnet50": "ResnetUser", "distilbert": "DistilbertUser"}
 USERS = [1, 10, 50, 100]
 WARMUP_S, MEASURE_S = 30, 60
 FIELDS = ["model", "users", "mode", "req_per_s", "p50_ms", "p95_ms", "p99_ms", "failures", "torch_threads",
-          "server_cores", "locust_cores", "cpu_model", "logical_cores", "ram_gb", "commit"]
+          "server_cores", "locust_cores", "cpu_model", "logical_cores", "ram_gb", "commit",
+          "power_plugged", "server_mode", "max_batch_size", "max_wait_ms"]
 
 
 def parse_stats(path: Path) -> dict:
@@ -34,9 +38,25 @@ def parse_stats(path: Path) -> dict:
             "p95_ms": float(row["95%"]), "p99_ms": float(row["99%"]), "failures": int(row["Failure Count"])}
 
 
-def start_server(cores: list[int], serial: bool, torch_threads: int):
-    env = {**os.environ, "FERRY_TORCH_THREADS": str(torch_threads)}
-    env["FERRY_MODE"] = "naive"  # the baseline is the unbatched server
+def parse_cores(spec: str) -> list[int]:
+    """'0-9' -> [0..9]; '10-11' -> [10, 11]; '3' -> [3]."""
+    lo, _, hi = spec.partition("-")
+    return list(range(int(lo), int(hi or lo) + 1))
+
+
+def preflight(cores: list[int]) -> bool:
+    """Abort rather than record junk: must be on AC with the benchmark cores mostly idle."""
+    plugged = (psutil.sensors_battery() or type("B", (), {"power_plugged": True})).power_plugged
+    load = psutil.cpu_percent(interval=10, percpu=True)
+    avg = sum(load[c] for c in cores) / len(cores)
+    if not plugged or avg >= 15:
+        raise SystemExit(f"preflight failed: power_plugged={plugged}, avg load on cores {cores} = {avg:.0f}% (need AC and < 15%)")
+    return plugged
+
+
+def start_server(cores: list[int], serial: bool, torch_threads: int, mode: str = "naive"):
+    env = {**os.environ, "FERRY_TORCH_THREADS": str(torch_threads), "FERRY_MODE": mode,
+           "FERRY_MAX_BATCH_SIZE": "8", "FERRY_MAX_WAIT_MS": "5"}
     env.pop("FERRY_SERIAL", None)
     if serial:
         env["FERRY_SERIAL"] = "1"
@@ -68,16 +88,20 @@ def machine() -> dict:
 
 
 def main():
+    def arg(name, default):
+        return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+
     serial_distil = "--serial-distilbert" in sys.argv
     n = os.cpu_count()
-    # Default 0 = one torch thread per server core (the untuned Phase 1 baseline).
-    t = int(sys.argv[sys.argv.index("--torch-threads") + 1]) if "--torch-threads" in sys.argv else 0
-    locust_cores, server_cores = [n - 2, n - 1], list(range(n - 2))
+    server_mode = arg("--mode", "naive")
+    t = int(arg("--torch-threads", 0))  # 0 = one torch thread per server core
+    locust_cores, server_cores = parse_cores(arg("--locust-cores", f"{n - 2}-{n - 1}")), parse_cores(arg("--server-cores", f"0-{n - 3}"))
+    plugged = preflight(server_cores + locust_cores)
     RAW.mkdir(parents=True, exist_ok=True)
     rows = []
     plan = [("parallel", list(MODELS))] + ([("serial", ["distilbert"])] if serial_distil else [])
     for mode, models in plan:
-        server, health = start_server(server_cores, mode == "serial", t or len(server_cores))
+        server, health = start_server(server_cores, mode == "serial", t or len(server_cores), server_mode)
         try:
             for model in models:
                 for users in USERS:
@@ -86,7 +110,9 @@ def main():
                     locust(MODELS[model], users, MEASURE_S, RAW / tag, locust_cores)
                     rows.append({"model": model, "users": users, "mode": mode, **parse_stats(RAW / f"{tag}_stats.csv"),
                                  "torch_threads": health["torch_threads"], "server_cores": server_cores,
-                                 "locust_cores": locust_cores, **machine()})
+                                 "locust_cores": locust_cores, **machine(), "power_plugged": plugged,
+                                 "server_mode": health["mode"], "max_batch_size": health.get("max_batch_size", ""),
+                                 "max_wait_ms": health.get("max_wait_ms", "")})
                     print(rows[-1], flush=True)
         finally:
             psutil.Process().cpu_affinity(list(range(n)))
@@ -94,7 +120,8 @@ def main():
                 p.kill()
             server.kill()
             server.wait()
-    out = "baseline.csv" if not t else f"baseline_threads{t}.csv"
+    default_out = "batched.csv" if server_mode == "batched" else ("baseline.csv" if not t else f"baseline_threads{t}.csv")
+    out = arg("--out", default_out)
     with open(ROOT / "results" / out, "w", newline="") as f:
         w = csv.DictWriter(f, FIELDS)
         w.writeheader()

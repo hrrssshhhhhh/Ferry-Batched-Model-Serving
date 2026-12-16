@@ -10,3 +10,11 @@ def test_parse_stats_reads_aggregated_row(tmp_path):
     f = tmp_path / "x_stats.csv"
     f.write_text(CSV)
     assert parse_stats(f) == {"req_per_s": 9.57, "p50_ms": 5.0, "p95_ms": 12.0, "p99_ms": 15.0, "failures": 2}
+
+
+def test_parse_cores():
+    from scripts.run_baseline import parse_cores
+
+    assert parse_cores("0-9") == list(range(10))
+    assert parse_cores("10-11") == [10, 11]
+    assert parse_cores("3") == [3]
