@@ -1,5 +1,5 @@
 [project]
-name = "batchserve"
+name = "ferry"
 version = "0.1.0"
 description = "High-throughput ML inference server with a hand-written dynamic batcher"
 readme = "README.md"

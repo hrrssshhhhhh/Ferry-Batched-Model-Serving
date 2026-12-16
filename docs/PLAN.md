@@ -1,10 +1,10 @@
-# BatchServe: end-to-end build plan
+# Ferry: end-to-end build plan
 
 Dec 16, 2026 · Harsh Jogani
 
 ## Overview
 
-BatchServe is a model-serving server you build from scratch in Python: it takes requests from many users at once, groups them into batches, runs them through ML models and returns results fast without crashing. It is a backend and ML-infrastructure project, not a RAG or chatbot app. Plan length: 7 phases (plus a demo-page add-on) over about 7–8 weeks at 2–3 hours a day, including one buffer week for the heavy phases (4 and 6).
+Ferry is a model-serving server you build from scratch in Python: it takes requests from many users at once, groups them into batches, runs them through ML models and returns results fast without crashing. It is a backend and ML-infrastructure project, not a RAG or chatbot app. Plan length: 7 phases (plus a demo-page add-on) over about 7–8 weeks at 2–3 hours a day, including one buffer week for the heavy phases (4 and 6).
 
 ### What it proves to readers
 
@@ -34,7 +34,7 @@ BatchServe is a model-serving server you build from scratch in Python: it takes 
 
 The server, scripts and tests are Python 3.12; the rest is YAML config files, a few Bash commands, and a small React (Vite) page for the live demo in Phase 6b. Every tool is free and runs on a laptop CPU.
 
-| Layer | Tool | What it does in BatchServe | Phase |
+| Layer | Tool | What it does in Ferry | Phase |
 |---|---|---|---|
 | Language | Python 3.12 + uv | Code and fast package/env management | 0 |
 | API | FastAPI + Uvicorn | HTTP endpoints: `/predict/{model}`, `/health`, `/metrics` | 1 |
@@ -56,14 +56,14 @@ The server, scripts and tests are Python 3.12; the rest is YAML config files, a 
 
 Every request goes through one path: gateway, queue, batcher, model, and back to the caller. Redis, monitoring and the model registry sit beside that path.
 
-![BatchServe architecture · request path top to bottom](architecture.png)
+![Ferry architecture · request path top to bottom](architecture.png)
 
 The batcher is the only box with real design trade-offs, so it gets the most code, tests and experiments.
 
 ### Repo layout
 
 ```
-batchserve/
+Ferry-Batched-Model-Serving/
 ├─ app/
 │  ├─ main.py            # FastAPI app, routes, startup/shutdown
 │  ├─ batcher.py         # dynamic batcher (the core)
@@ -93,7 +93,7 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 
 ### Phase 0 — Setup (2 days)
 
-- [ ] Install Python 3.12, uv, Docker Desktop, Git; create the GitHub repo `batchserve` with the folder layout from the Architecture section
+- [ ] Install Python 3.12, uv, Docker Desktop, Git; create the GitHub repo `Ferry-Batched-Model-Serving` with the folder layout from the Architecture section
 - [ ] `uv init`, add FastAPI, Uvicorn, PyTorch (CPU build), torchvision, transformers, pytest. Get the CPU build by pointing `torch` and `torchvision` at the `pytorch-cpu` index under `[tool.uv.sources]` in `pyproject.toml`; the default build is 2 GB+ and bloats the Docker image later
 - [ ] Write a one-paragraph README stating the goal and the planned experiments
 
@@ -233,11 +233,11 @@ The whole project can cost close to zero: all development and experiments run on
 
 ## Resume, README and interviews
 
-Add BatchServe to the resume only after Phase 6, with real numbers in place of the brackets. Until then, keep LeaseGen for applications that close earlier.
+Add Ferry to the resume only after Phase 6, with real numbers in place of the brackets. Until then, keep LeaseGen for applications that close earlier.
 
 ### Resume entry (replaces LeaseGen)
 
-**BatchServe: High-Throughput ML Inference Server** | Python, FastAPI, asyncio, ONNX Runtime, Redis, Docker, Prometheus, AWS | GitHub | Live
+**Ferry: High-Throughput ML Inference Server** | Python, FastAPI, asyncio, ONNX Runtime, Redis, Docker, Prometheus, AWS | GitHub | Live
 
 - Built a model-serving system from scratch with a dynamic batcher, bounded request queue and backpressure; raised throughput from [X] to [Y] req/s at p95 latency under [Z] ms
 - Kept the server stable at 2× overload (0 crashes vs [N] failures without backpressure) and swapped model versions live with zero failed requests
@@ -261,7 +261,7 @@ Add BatchServe to the resume only after Phase 6, with real numbers in place of t
 - **Why inference runs off the event loop:** a blocking model call would freeze every other request.
 - **Scaling next:** several workers sharing a Redis queue behind a load balancer; autoscale on queue length.
 
-**How it supports your MS application:** in the SOP, one sentence is enough: NeuroSeg shows you can build models, BatchServe shows you can run them reliably at scale.
+**How it supports your MS application:** in the SOP, one sentence is enough: NeuroSeg shows you can build models, Ferry shows you can run them reliably at scale.
 
 ## Learning resources and sources
 
