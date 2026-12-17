@@ -226,3 +226,9 @@ def test_shutdown_finishes_inflight_and_fails_queued(monkeypatch):
     inflight, queued = asyncio.run(main())
     assert inflight.status_code == 200 and inflight.json()["result"] == {"value": 2}
     assert queued.status_code == 503
+
+
+def test_deeply_nested_json_is_400_not_500():
+    with client() as c:
+        r = c.post("/predict/dummy", content=b"[" * 30_000, headers={"content-type": "application/json"})
+    assert r.status_code == 400

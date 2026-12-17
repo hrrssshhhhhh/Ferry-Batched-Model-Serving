@@ -42,15 +42,19 @@ async def read_input(model: str, request: Request):
             return {"type": "http.request", "body": body, "more_body": False}
 
         try:  # parse the already-capped bytes, not the stream
-            upload = (await Request(request.scope, replay).form()).get("file")
+            form = await Request(request.scope, replay).form()
         except Exception:
             raise HTTPException(400, "expected multipart form with field 'file'") from None
-        if upload is None or isinstance(upload, str):
-            raise HTTPException(400, "missing form field 'file'")
-        return m, await upload.read()
+        try:
+            upload = form.get("file")
+            if upload is None or isinstance(upload, str):
+                raise HTTPException(400, "missing form field 'file'")
+            return m, await upload.read()
+        finally:
+            await form.close()  # uploads over 1 MB spool to temp files; nobody else owns this form
     try:
         body = json.loads(await read_body(request, MAX_TEXT_BODY_BYTES))
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: deeply nested arrays fit easily in 64 KB
         raise HTTPException(400, "body must be JSON") from None
     if not isinstance(body, dict) or "text" not in body:
         raise HTTPException(400, "missing field 'text'")
