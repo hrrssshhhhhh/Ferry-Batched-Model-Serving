@@ -74,6 +74,7 @@ def main():
                                  "locust_cores": locust_cores, **machine(), "power_plugged": plugged,
                                  "max_batch_size": health["max_batch_size"], "max_wait_ms": health["max_wait_ms"]})
                     print(rows[-1], flush=True)
+                    assert cache == "off" or rows[-1]["n_hits"], "cache on but 0 hits: server cannot reach Redis?"
                 finally:
                     psutil.Process().cpu_affinity(list(range(n)))
                     for p in psutil.Process(server.pid).children(recursive=True):
