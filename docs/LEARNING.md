@@ -388,9 +388,26 @@ What it shows:
 - DistilBERT after shed-before-preprocess: 83.4 and 86.3 req/s vs 67.6 and 83.5 before. The new runs agree more closely, but the old repeat already reached 83.5, so with two runs each this is **not a clear improvement**. It is still far below the closed-loop max of about 140 req/s.
 - Limits off: nothing was rejected, but every request waited 12-17 s. Once replies take longer than the 5 s send period, each user sends again as soon as it gets an answer, so the test turns into a closed loop and 2x load was never reached (98 and 16.5 req/s arrived). These rows show what an unbounded queue costs in latency, not behavior at 2x.
 
-Still pending: the cache measurement against a real Redis server. No numbers until it is measured.
+The cache was measured separately against a real Redis; see the next section.
 
-**In simple words:** I flooded the restaurant with twice as many customers as it can serve. It never fell over. The text kitchen turned the extra people away politely. The photo kitchen let too many people into a long line, and about a quarter of them waited too long and were sent home with nothing; after I shortened that line to 24, nobody was sent home after waiting in either of my two test runs; the extra people were turned away at the door instead. Checking the line before taking anyone's coat didn't clearly speed up the text kitchen; two runs each are not enough to claim it. And with no line limit at all, everybody got served, but 12 to 17 seconds late, which is the whole reason the limits exist. I haven't timed the notebook with a real Redis yet.
+**In simple words:** I flooded the restaurant with twice as many customers as it can serve. It never fell over. The text kitchen turned the extra people away politely. The photo kitchen let too many people into a long line, and about a quarter of them waited too long and were sent home with nothing; after I shortened that line to 24, nobody was sent home after waiting in either of my two test runs; the extra people were turned away at the door instead. Checking the line before taking anyone's coat didn't clearly speed up the text kitchen; two runs each are not enough to claim it. And with no line limit at all, everybody got served, but 12 to 17 seconds late, which is the whole reason the limits exist.
+
+### Results: the cache against a real Redis
+
+Setup: batched server, Redis 7 in Docker (bound to 127.0.0.1), 10 closed-loop users, a fresh server and an empty Redis per run, 3 runs each with the cache off and on, medians reported. The workload (`CacheUser` in `loadtest/locustfile.py`) repeats an earlier input 25% of the time and otherwise sends a new unique one (a tag on the sentence, a few random bytes after the JPEG end marker), so the hit ratio comes from the repeat rate, not from the small test set. 25% is an assumed rate, not a measured one. Runner `scripts/run_cache.py`; full table in `results/README.md`.
+
+| model | cache | req/s | hit ratio | p50 / p95 all (ms) | hit p50 (ms) | miss p50 (ms) |
+|---|---|---|---|---|---|---|
+| DistilBERT | off / on | 96.1 / 116.5 (1.21x) | 24.4% | 100 / 130 vs 110 / 130 | 5 | 100 vs 110 |
+| ResNet-50 | off / on | 20.4 / 24.3 (1.19x) | 23.8% | 480 / 590 vs 510 / 620 | 10 | 480 vs 520 |
+
+What it shows:
+- The hit ratio matched the repeat rate, and a hit takes 5-10 ms against 100-500 ms for a model call.
+- Throughput rose about 20% (the ceiling for 24% hits is 1.32x). The median and p95 over all requests did not improve: at 24% hits the median request is still a miss, and in a closed loop the faster hits bring more requests, so misses wait a little longer. A cache with a low hit ratio speeds up repeats and total throughput, not new inputs.
+- One Redis timeout in about 23,000 cache-on requests, served as a miss.
+- A bug only a real Redis could show: the default URL was `redis://localhost:6379/0`. On Windows, `localhost` tried IPv6 first and took about 2 s to fall back, past the 0.5 s timeout, so every call failed open: 0 hits, about 1.1 s per request, and no error except a log warning. The default is now `127.0.0.1`. Fail-open hid the problem; the hit ratio exposed it.
+
+**In simple words:** I let a quarter of the customers order exactly what someone ordered before. The notebook answered those in 5 to 10 thousandths of a second instead of cooking for a tenth to half a second, and the kitchen served about 20% more people in total. But a typical customer did not get served faster, because three out of four still had something new that had to be cooked, and they now queued behind slightly more people. The first try found nothing in the notebook at all: the kitchen was looking for it at the wrong address, gave up after half a second, and quietly cooked everything. The fix was writing the exact address down.
 
 ---
 
@@ -408,6 +425,7 @@ Still pending: the cache measurement against a real Redis server. No numbers unt
 - **"How do you protect the server from bad input?"** Size caps checked on Content-Length and on bytes actually received (413), a Pillow pixel limit against decompression bombs (hard error above 50 MP), nested-JSON `RecursionError` as 400, and `--limit-concurrency 512`.
 - **"What's in your cache key and why?"** sha256 of length-prefixed model name, model version and raw input. The version makes a model update invalidate old answers; checking before preprocessing makes a hit skip all work.
 - **"What if Redis goes down?"** Fail-open: 0.5 s timeouts, no retries, every error is a miss. The cache can never fail a request; at worst a miss loses about 1 s (a timed-out `get` plus a timed-out `set`).
+- **"Did the cache help?"** With 25% repeated inputs against a real Redis: hit ratio about 24%, hits in 5-10 ms, about 20% more throughput, but median latency unchanged because most requests are still new. It also caught a Windows `localhost` (IPv6 first, about 2 s) bug that made every cache call fail open.
 - **"Why is the cache off in your benchmarks?"** The load test repeats a small input set, so everything would be a hit and I'd be measuring Redis.
 - **"How does shutdown work?"** Uvicorn stops accepting and drains open requests for up to 30 s (the 2 s queue timeout means the queue empties well before that); then the batcher finishes the running batch and returns 503 to anything still queued.
 - **"Why open-loop load for overload tests?"** A closed loop slows down with the server and can never overload it; fixed arrival rate can.
