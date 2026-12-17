@@ -1,0 +1,438 @@
+# Ferry: what I built and why
+
+Study notes for interviews. Each idea is written twice: first in proper technical language (the way to say it in an interview), then **In simple words** right below it. The file grows with every phase.
+
+Code references point at the real files, so you can open them while reading.
+
+---
+
+## Part 0 · The project in one breath
+
+Ferry is an ML inference server written from scratch in Python. It accepts concurrent HTTP requests for two models (ResNet-50 for image classification, DistilBERT SST-2 for sentiment), groups concurrent requests into batches with a hand-written dynamic batcher, and runs each batch in a single forward pass. Later phases add backpressure, caching, ONNX/INT8 acceleration, live model swaps, monitoring and a cloud deployment. Every design choice is measured with load tests rather than assumed.
+
+**In simple words:** Ferry is a waiter for AI models. Lots of people send it pictures or sentences at the same time. Instead of cooking one order at a time, it collects a few orders that arrived together and cooks them in one go, then hands each person their own plate. Then I measured whether that actually makes things faster.
+
+### Why this project exists
+
+"Design a system that serves a model to many users" is a classic system-design interview question. Most candidates answer from blog posts. Ferry lets me answer with numbers I measured myself, including the cases where my idea did not work.
+
+**In simple words:** Anyone can say "batching makes it faster". I can say "I tried it, here is when it was 25% faster and here is when it was 20% slower, and here is why."
+
+---
+
+## Part 1 · Phase 0: setup
+
+### Python 3.12 + uv, CPU-only PyTorch
+
+The project uses `uv` for dependency and environment management (`pyproject.toml` + `uv.lock`). PyTorch and torchvision are pulled from the `pytorch-cpu` index via `[tool.uv.sources]`, because the default wheels bundle CUDA and are over 2 GB, which would bloat the Docker image in Phase 5.
+
+**In simple words:** `uv` installs the libraries and locks their exact versions so the project runs the same on any machine. I picked the small CPU-only version of PyTorch because my laptop has no usable GPU for this, and the normal version is huge.
+
+### Lock file and reproducibility
+
+`uv.lock` pins every transitive dependency to an exact version and hash. Anyone running `uv sync` gets an identical environment, which matters because benchmark numbers can change between library versions.
+
+**In simple words:** The lock file is a shopping list with exact brands and sizes. If someone else buys from the same list, they get exactly my setup, so my speed numbers can be repeated.
+
+---
+
+## Part 2 · Phase 1: the naive server and baseline numbers
+
+### The Model interface (`app/models/base.py`)
+
+Every model implements one abstract base class with four methods: `load()` (load weights, switch to eval mode), `preprocess(raw)` (one raw request → one model-ready item, raising `ValueError` on bad input), `predict(batch)` (one forward pass over a list of items) and `postprocess(outputs)` (one JSON-serialisable dict per item, in order). The server and batcher only talk to this interface, so adding a model, or swapping PyTorch for ONNX Runtime in Phase 4, does not touch the serving code.
+
+**In simple words:** Every model has to follow the same four-step recipe: get ready, clean up the input, think, and write the answer nicely. Because all models follow the same recipe, the server does not care which model it is talking to. I can plug in a new model like a new appliance into the same socket.
+
+### Why `predict` takes a list, even in the naive server
+
+`predict` always receives a batch (a list of length ≥ 1). The naive server just passes a list of one. This means the batcher needs no special model code: batching is purely a serving concern.
+
+**In simple words:** The model always expects a tray of orders. Without batching, the tray has one order on it. With batching, the tray has eight. The model does not need to know the difference.
+
+### ResNet-50 (`app/models/resnet.py`)
+
+ResNet-50 is a 50-layer convolutional neural network trained on ImageNet (1,000 classes). Preprocessing decodes the JPEG with Pillow, converts it to RGB, then applies the weights' own transforms (resize, centre crop to 224×224, normalise with ImageNet mean/std). `predict` stacks the tensors with `torch.stack` into shape `[batch, 3, 224, 224]` and runs a forward pass under `torch.inference_mode()`. `postprocess` applies softmax and returns the top-5 labels with probabilities.
+
+**In simple words:** ResNet-50 looks at a photo and guesses what's in it out of 1,000 things (cat, car, pizza…). Before it looks, every photo is resized to the same small square so they can be stacked together like a deck of cards. It returns its five best guesses with how sure it is.
+
+### `torch.inference_mode()` and `.eval()`
+
+`.eval()` switches layers like dropout and batch-norm to inference behaviour. `inference_mode()` disables autograd tracking (no gradient graph is built), which saves memory and time. Both are required for correct and fast serving.
+
+**In simple words:** During training the model keeps notes so it can learn from mistakes. When serving, it is not learning anymore, so I tell it to stop keeping notes. That makes it faster and use less memory.
+
+### DistilBERT SST-2 (`app/models/distilbert.py`)
+
+DistilBERT is a distilled (smaller, about 40% fewer parameters, about 60% faster) version of BERT, a transformer language model. The checkpoint used is fine-tuned on SST-2 (Stanford Sentiment Treebank), a binary sentiment task: POSITIVE or NEGATIVE. Preprocessing tokenizes the text into input IDs, truncated at 512 tokens (the model's maximum sequence length).
+
+**In simple words:** DistilBERT reads a sentence and says if it is happy or unhappy. Before reading, the sentence is chopped into word pieces and each piece becomes a number. Anything longer than 512 pieces is cut off because the model cannot read more than that.
+
+### FastAPI, Uvicorn and ASGI
+
+FastAPI is a Python web framework built on Starlette; Uvicorn is the ASGI server that runs it. ASGI (Asynchronous Server Gateway Interface) lets one process handle many connections concurrently on a single event loop. The API has `POST /predict/{model}` (multipart file for ResNet, JSON `{"text": ...}` for DistilBERT) and `GET /health`.
+
+**In simple words:** FastAPI is the menu and the rules for ordering. Uvicorn is the front door that takes the orders in. ASGI is what lets one front desk handle many customers at once instead of finishing one completely before greeting the next.
+
+### The event loop, and `async def` vs plain `def` routes
+
+FastAPI runs `async def` handlers directly on the event loop, so any blocking call inside them (like a 100 ms model forward pass) freezes every other request. Plain `def` handlers are run in a thread pool (AnyIO's default limit is 40 threads), so they run in parallel without blocking the loop. The naive server uses a plain `def` route on purpose.
+
+**In simple words:** The event loop is one very fast receptionist. If the receptionist personally cooks a meal, nobody else gets served until it's done. A plain `def` route hands the cooking to one of about 40 kitchen helpers, so the receptionist stays free.
+
+### What "naive" means here (the fair baseline)
+
+The naive server is parallel and unbatched: each request runs its own `predict([item])` in a thread-pool thread, so up to ~40 model calls run at the same time. This is the fair comparison for batching. An optional serial variant (`FERRY_SERIAL=1`, a lock around the model call) exists as a weaker reference line. Comparing batching against a serial server would inflate the gain.
+
+**In simple words:** To prove batching helps, I compare it against a server that is already doing its best without batching: many requests at once, each on its own. Comparing against a server that does one request at a time would be cheating, like racing a car against someone walking.
+
+### Torch threads (intra-op parallelism) and oversubscription
+
+PyTorch parallelises each operation (for example a matrix multiply) across `torch.get_num_threads()` threads, by default one per core. With 40 concurrent requests each using 10 threads, the OS juggles 400 busy threads on 10 cores: this is oversubscription, and context switching and cache thrashing make everything slower. Setting `FERRY_TORCH_THREADS=1` for the naive server ("tuned naive") gives each request one thread, so ten requests fill ten cores cleanly. `configure_torch_threads()` in `base.py` applies the setting and `/health` reports it.
+
+**In simple words:** Each request can split its work among helpers. If every one of 40 requests grabs 10 helpers, you have 400 helpers fighting over 10 desks, and they waste time swapping seats. Giving each request just one helper means 10 requests sit at 10 desks and just work. The "untuned" server was up to 3× slower only because of this.
+
+### Load testing with Locust (`loadtest/locustfile.py`)
+
+Locust simulates N concurrent users. Each user sends a request, waits for the reply, then sends the next (`wait_time = constant(0)`), which is a closed-loop load model. Inputs are varied (50 JPEGs, 200 sentences) so caches and identical-input effects do not flatter the numbers. Runs are headless with `--csv` for repeatable output.
+
+**In simple words:** Locust is a crowd of fake users. Each fake user orders, waits for the food, then immediately orders again. I give them different photos and sentences so the server can't cheat by remembering the last answer.
+
+### Closed loop vs open loop
+
+In a closed-loop test, the number of users is fixed and each waits for its reply, so a slow server automatically receives fewer requests: load self-regulates. In an open-loop test, requests arrive at a fixed rate regardless of how fast the server replies, which is how real overload happens. Phase 3 and Experiment 4 need open loop (Locust `constant_throughput`) to actually overload the server.
+
+**In simple words:** In my normal tests, customers wait politely for their food before ordering again, so the kitchen can never be truly flooded. Real life isn't polite: new customers keep walking in no matter how slow the kitchen is. To test overload, I need the impolite version.
+
+### Throughput, latency and percentiles (p50 / p95 / p99)
+
+Throughput is successful requests per second. Latency is the time for one request. p50 is the median; p95 means 95% of requests were faster than this; p99 is the slowest 1% boundary. Averages hide the tail: one 10-second request among a hundred 50 ms ones barely moves the average but ruins that user's experience. Production SLOs are written in percentiles.
+
+**In simple words:** Throughput is how many plates leave the kitchen per second. Latency is how long one customer waits. p95 means "95 out of 100 people waited less than this". I care about the slowest people, not the average, because the average hides the person who waited ten minutes.
+
+### Little's Law (a sanity check on my own numbers)
+
+For a stable system, L = λ × W: the number of requests in the system equals throughput times average time in the system. In a closed loop with 50 users, L = 50, so at 22.5 req/s the average latency must be about 50 / 22.5 ≈ 2.2 s. My measured numbers match this, which is a quick way to catch a broken benchmark.
+
+**In simple words:** If 50 people are always in the restaurant and 22 leave per second, each person must be staying about 2 seconds. If my measurements had said 0.1 seconds, I'd know something was broken.
+
+### Benchmark hygiene (`scripts/run_baseline.py`)
+
+The laptop is an Intel i5-13450HX with performance cores (P-cores) and efficiency cores (E-cores). The runner pins the server to logical cores 0–9 and Locust to 10–11 with CPU affinity (Locust's `--processes` is unsupported on Windows), leaving 12–15 for background apps. A 10-second preflight aborts if the laptop is on battery or the benchmark cores are over 15% busy. Every point gets a 30-second discarded warm-up, then a 60-second measured run. Each CSV row records CPU, cores, RAM, commit hash, torch threads and batcher settings.
+
+**In simple words:** A speed test is only fair if the track is the same every time. So the server and the fake users get their own CPU cores and don't fight. The test refuses to run on battery (the laptop slows itself down on battery). It warms up first, like stretching before a race, and writes down every setting so anyone can repeat it.
+
+### Lesson learned: one run is not a result
+
+Early single runs drifted up to 50% between sessions (battery power, busy E-cores). The fix was to repeat runs, alternate the two configurations (naive, batched, naive, batched) so drift hits both equally, and report the median with min–max. The README explicitly marks the old single-run numbers as unreliable instead of quietly deleting them.
+
+**In simple words:** I once got a result that looked amazing (1.8× faster) and it turned out the laptop was just in a different mood that day. Now I run each test several times, take the middle value, and admit when an old number was wrong.
+
+---
+
+## Part 3 · Phase 2: the dynamic batcher (`app/batcher.py`)
+
+### Why batching should help at all
+
+A forward pass has fixed per-call overhead (Python dispatch, kernel launch, memory allocation) and is built from matrix multiplies, which run more efficiently on larger matrices (better cache reuse and SIMD utilisation). Running eight inputs as one `[8, …]` tensor amortises the overhead and turns several small matrix multiplies into one bigger one. On GPUs this effect is huge; on CPUs it is modest.
+
+**In simple words:** Starting the oven has a cost, whatever you bake. Baking eight cookies on one tray costs much less than turning the oven on eight times. On a GPU the tray is enormous; on a CPU the tray is small, so the saving is smaller.
+
+### Dynamic batching: the size-or-timeout rule
+
+Each model has its own `Batcher` with an `asyncio.Queue`. A background task takes the first request, then keeps collecting until either `max_batch_size` items are collected (default 8) or `max_wait_ms` (default 5 ms) has passed since the first item arrived, whichever comes first. This is the same rule as Triton's dynamic batcher and Ray Serve's `@serve.batch`. The deadline is measured from the first item's arrival time (stored with it in the queue), not from when the loop picked it up, so a busy loop does not silently stretch the wait.
+
+**In simple words:** The bus leaves when it's full (8 seats) or when the first passenger has waited 5 ms, whichever happens first. Busy times: full buses leave quickly. Quiet times: a lonely passenger never waits more than 5 ms. The clock starts when the first passenger reaches the stop, not when the driver notices them.
+
+### The trade-off: latency vs throughput
+
+A larger `max_batch_size` and longer `max_wait_ms` increase throughput under load but add queueing delay to each request, especially at low load where a request waits for others that never come. Experiments 2 and 3 measure this curve.
+
+**In simple words:** Waiting longer to fill the bus moves more people per hour but each person waits longer at the stop. There is no free lunch; you pick the balance.
+
+### Futures: how each caller gets its own answer
+
+`submit(item)` creates an `asyncio.Future`, puts `(item, future, arrival_time)` on the queue, and `await`s the future. After the batch runs, the batcher calls `future.set_result(...)` on each entry in order, so result *i* goes to caller *i*. Each caller also gets the `batch_size` it was part of.
+
+**In simple words:** Each customer gets a numbered ticket (the future) and waits. When the batch is cooked, each plate is handed to the matching ticket number. Nobody gets someone else's food.
+
+### Preprocess before queueing
+
+Image decoding and tokenizing happen in each request's handler (`asyncio.to_thread(m.preprocess, raw)` in `app/main.py`), in parallel, off the event loop. Only ready tensors or token IDs enter the queue. Otherwise the single batcher loop would decode every image one by one and become the bottleneck. It also means most bad inputs are rejected with 400 before they can reach a batch.
+
+**In simple words:** Each customer chops their own vegetables before joining the line, so the chef only cooks. If the chef had to chop for everyone, the chef would be the slow part. And if a customer brings rotten vegetables, they're turned away at the door, not in the middle of cooking.
+
+### Inference off the event loop, one worker thread per model
+
+The model call runs via `loop.run_in_executor` on a `ThreadPoolExecutor(max_workers=1)` per model. Off the loop, because a blocking forward pass would freeze all request handling. Exactly one worker, so two batches of the same model never compete for the same cores; the batched server uses all 10 torch threads inside that one call. PyTorch releases the GIL inside its C++ kernels, so this thread does real parallel work.
+
+**In simple words:** One dedicated chef per model, working in the back kitchen so the receptionist stays free. Only one chef, so two batches never fight over the stove. That chef uses all 10 burners for each batch.
+
+### Overlapping collection with execution, then topping up
+
+While batch N runs in the worker thread, the loop is already collecting batch N+1. Before dispatching, it awaits the in-flight batch (wrapped in `asyncio.shield` so cancelling the loop cannot cancel a running batch), then tops up with anything that arrived while the model was busy. Under saturation this produces full batches rather than whatever the 5 ms window caught.
+
+**In simple words:** While the chef cooks one tray, the next tray is being filled. When the chef is free, the waiter grabs everyone else who showed up in the meantime and adds them to the tray, so the chef always cooks a full tray when the restaurant is busy.
+
+### Skipping callers that gave up
+
+When forming a batch, entries whose future is already `done()` (for example the client disconnected or was cancelled) are dropped, so the model never wastes compute on requests nobody is waiting for. Phase 3's per-request timeout builds on this.
+
+**In simple words:** If someone left the restaurant before their food was cooked, don't cook it.
+
+### Dynamic padding for DistilBERT
+
+Transformers need a rectangular tensor, so shorter sentences in a batch are padded. Ferry pads each batch only to its longest sentence (`tokenizer.pad`), not to a fixed 512, and passes an attention mask so the model ignores padding. The padded-token fraction is logged at debug level. The cost: one long sentence in a batch makes every sentence in that batch pay for its length. Sorting or bucketing by length would reduce that (optional, not done).
+
+**In simple words:** To stack sentences like bricks they must be the same length, so short ones get blank filler. I only fill up to the longest sentence in that group, not to the maximum possible size. A "mask" tells the model "ignore the filler". The downside: one very long sentence makes the whole group slow.
+
+### Error isolation: one bad input fails only itself
+
+If a whole batch call raises, `_execute` retries each item alone; each request then gets its own result or its own exception. A single bad input therefore cannot fail seven good requests. `_execute` is written so that it never raises: every future always ends up resolved, so no caller hangs forever.
+
+**In simple words:** If a tray of eight burns, the chef cooks each one separately to find the bad ingredient. Seven people still get food; only the one with the bad order gets an error. And every customer always gets *some* answer, never silence.
+
+### Graceful stop (`Batcher.stop`) and 503
+
+On shutdown the collecting loop is cancelled. A batch already executing finishes and its callers get results; items collected but never dispatched, and anything still queued, fail with `BatcherStopped`, which the API turns into HTTP 503. The thread pool is shut down with `wait=True`. Phase 3 extends this to full graceful shutdown.
+
+**In simple words:** At closing time, food already in the oven is finished and served. People still in line are told politely "we're closed" (503) instead of being left waiting forever.
+
+### Testing with a dummy model (`tests/dummy_model.py`)
+
+Unit tests use a tiny `DummyModel` that doubles numbers and records every batch size it sees, with an optional delay. This lets tests check exact batching behaviour (never above `max_batch_size`, a lone request returns within `max_wait_ms` + inference time, results go to the right caller, a bad item fails alone) in milliseconds, with no model downloads. Tests that load real weights are marked `integration` and excluded by default (`addopts = "-m 'not integration'"`), which also keeps CI fast later.
+
+**In simple words:** To test the waiter, I don't need a real chef. A fake chef that just doubles numbers and writes down tray sizes is enough to prove the waiter is doing its job, and the tests run in a blink.
+
+---
+
+## Part 4 · Phase 2 results, and why they came out this way
+
+### The numbers (repeated runs, 50 users, medians)
+
+| model | tuned naive | batched | ratio |
+|---|---|---|---|
+| DistilBERT | 112 req/s | 140 req/s | 1.25× faster |
+| ResNet-50 | 28.5 req/s | 22.5 req/s | 0.79× (slower) |
+
+**In simple words:** Batching made the sentence model 25% faster and the photo model 20% slower.
+
+### Why ResNet-50 got slower on CPU (likely cause, not yet proven)
+
+ResNet-50 is compute-heavy: each image is already a large convolution workload. With 1 thread per request, 10 concurrent requests keep all 10 cores fully busy with no coordination cost. A batched call instead splits one big workload across 10 intra-op threads, which scales sub-linearly (synchronisation between threads, memory bandwidth limits, serial parts of the graph). On a GPU the opposite holds, because a single image cannot fill thousands of GPU cores.
+
+**In simple words:** Each photo is already a big job. Ten workers each doing one whole photo is perfectly efficient. Ten workers sharing one giant tray of photos have to keep coordinating, and that wastes time. On a GPU, with thousands of tiny workers, one photo can't keep them busy, so batching wins there.
+
+### Why DistilBERT got faster
+
+Short sentences produce small matrix multiplies with high per-call overhead relative to the actual math. Grouping them gives bigger, more efficient matrix operations and amortises Python and dispatch overhead, which outweighs the padding cost.
+
+**In simple words:** Each sentence is a tiny job, so the "turning the oven on" cost is a big part of it. Grouping tiny jobs saves that cost. Photos were big jobs, so there was little overhead to save.
+
+### How to talk about a negative result
+
+The plan's target ("clearly higher than baseline at 50+ users") was met modestly for DistilBERT and not met for ResNet-50. That is reported as-is. A possible follow-up (Phase 2b, not done) is a batched ResNet with two inference workers of 5 threads each, combining batching with some request-level parallelism.
+
+**In simple words:** I didn't hide the bad result. Saying "here is where my idea failed, here is my best explanation, and here is what I'd try next" is more convincing in an interview than claiming everything worked.
+
+---
+
+## Part 5 · Phase 3: reliability (backpressure, limits, timeouts, cache, shutdown)
+
+Phase 3 is about what happens when things go wrong: more traffic than the server can handle, hostile or huge inputs, Redis going down, and the server being stopped mid-request. Settings are in `app/main.py` (environment variables) and the README's "Reliability settings" section.
+
+**In simple words:** Phases 1 and 2 made the restaurant fast. Phase 3 makes sure it doesn't fall apart when it gets crowded, when someone orders something ridiculous, or when it's closing time.
+
+### Why an unbounded queue is dangerous
+
+In Phase 2 the batcher's `asyncio.Queue` had no size limit. If requests arrive faster than the model can serve them (an open-loop overload), the queue grows forever. By Little's Law (L = λ × W), if L keeps growing while throughput λ is fixed at the server's capacity, the wait W keeps growing too: latency has no upper bound. Memory grows with every queued tensor, and eventually every request is late, because each new request waits behind all the old ones. The server is still "working" but useful throughput (answers that arrive in time) drops towards zero. Phase 2 already showed the symptom in a closed loop: ResNet p50 was 5.5 s at 100 users (noted in `scripts/run_baseline.py`).
+
+**In simple words:** If the bus stop line can grow forever, then in a rush hour the line just gets longer and longer. Everyone eventually gets a bus, but they all arrive hours late, so nobody is happy. A line that never stops growing also needs more and more space.
+
+### Bounded queue and load shedding: 429 + Retry-After
+
+The queue is now created as `asyncio.Queue(max_queue_size)` (default 64 per model, `FERRY_MAX_QUEUE_SIZE`; `FERRY_MAX_QUEUE_SIZE_<MODEL>` overrides it for one model, see "Sizing the queue" below). `submit` uses `put_nowait`; if the queue is full it raises `QueueFull` immediately, and the API answers **429 Too Many Requests** with `Retry-After: 1`. This is load shedding: rejecting extra work fast and cheaply, so the requests already accepted still finish in reasonable time. A fast "no" also lets a client or load balancer retry elsewhere, instead of hanging.
+
+**In simple words:** When the line at the bus stop is full, new people are told straight away "come back in a second" instead of joining a line that will make everyone late. Turning a few people away quickly keeps the bus on time for the people already waiting.
+
+### Where the bound really is
+
+`max_queue_size` limits only the `asyncio.Queue`. The batcher loop also pulls up to `max_batch_size` (8) items out of the queue into the batch it is collecting, and one more batch can be executing in the worker thread. So per model, up to 64 requests wait in the queue, plus up to 8 in the batch being collected, plus up to 8 in the batch currently running: about 80 accepted requests at most. Requests still being decoded or tokenized (before `submit`) are not counted at all. Queue size alone is not a time limit: at the Phase 2 ResNet rate (about 22.5 req/s), 64 queued requests are roughly 2.8 s of work, more than the 2 s queue timeout. For ResNet the timeout is what actually caps the wait; the last requests in a full queue would time out before their turn. The overload test confirmed this (about 23% 504s), which is why ResNet now runs with a per-model bound of 24 (below).
+
+All of this (queue bound, 429, 504) exists only in batched mode. Naive mode has no queue of its own: requests wait for Starlette's thread pool (40 threads) with no bound and no timeout, so only `--limit-concurrency` limits it.
+
+**In simple words:** The "64 people" sign is only on the waiting line. Eight more people may already be standing at the bus door, and up to eight more are on the bus that is driving, so about 80 in total. And for the slow photo model, 64 people is already more than two seconds of work, so the people at the back of a full line run out of time (the two-second rule, below) before their turn. These rules only exist in the batching restaurant; the simple one-cook-per-order version has no line limit.
+
+### 429 vs 503 vs 504
+
+- **429** (Too Many Requests): this model's queue is full right now. Retry later (`Retry-After: 1`). A client problem in the sense of "you (all) are sending too much".
+- **503** (Service Unavailable): the server cannot take work at all: it is shutting down (`BatcherStopped`), or Uvicorn's `--limit-concurrency` is reached.
+- **504** (Gateway Timeout): the request was accepted but waited longer than `FERRY_QUEUE_TIMEOUT_MS` (default 2000) without being dispatched, so it was dropped and never ran. The clock starts when the request enters the queue (after decoding), not when it reached the server. Strictly, 504 is meant for gateways and proxies; I use it because it says "timed out" and is clearly different from 429 and 503.
+
+All three are mapped in `infer_batched` in `app/main.py`, and the full table is in the README.
+
+**In simple words:** 429 means "the line is full, try again in a second". 503 means "we're closed" (or the building is packed to the doors). 504 means "you were in line, but you waited too long, so we gave up on your order".
+
+### Limits at the edge (413 and 400)
+
+Every input is capped before it can cost real work:
+- Uploads (the whole multipart body) are capped at 5 MiB (`MAX_UPLOAD_BYTES`), JSON bodies for text models at 64 KiB (`MAX_TEXT_BODY_BYTES`), and the text itself at 2,000 characters (`MAX_TEXT_CHARS`). Over the limit is **413 Payload Too Large**.
+- `read_body` checks the `Content-Length` header first, but also counts the bytes as they stream in, because Content-Length can lie or be missing (chunked uploads). The multipart form is then parsed from those already-capped bytes, not from the raw stream, and the form is closed afterwards because uploads over 1 MiB spool to temp files.
+- A small compressed image can decode into a huge bitmap (a decompression bomb). `app/models/resnet.py` sets `Image.MAX_IMAGE_PIXELS = 25_000_000`. Pillow checks the size when the image is opened, before decoding: from 25 to 50 MP it only emits a `DecompressionBombWarning` and the image is still processed; above twice the limit (50 MP, about 150 MB of RGB) it raises `DecompressionBombError`, which `preprocess` turns into `ValueError` → **400**. So the real hard limit is 50 MP, not 25.
+- `json.loads` raises `RecursionError` (not `ValueError`) on deeply nested arrays like 30,000 `[` characters, which fit inside 64 KiB. That used to be a 500; it is now caught and returned as **400**.
+- Uvicorn runs with `--limit-concurrency 512`: once 512 connections are open (idle keep-alive connections count too) or 512 requests are running, it answers 503 before our code runs. It is far above the 100 users the closed-loop benchmarks use, so there it is only a safety net against abuse. But each Locust user keeps its own connection open, so an open-loop run with more than about 500 users (the 1,400-user DistilBERT overload run below) would hit it and get 503s; that run used `--limit-concurrency 4096` (see "Benchmark traps" below).
+
+**In simple words:** The doorman checks bags before anyone gets in. Bags over a size are refused. He doesn't just trust the label on the bag; he weighs what's actually inside. A tiny zipped photo that would explode into something gigantic is refused (a big-but-reasonable one only gets a warning; past 50 megapixels it's refused). A message that is just brackets inside brackets inside brackets is refused instead of crashing the server. And if 512 people are already inside, even ones just sitting at a table doing nothing, the door stays shut, which is why my 1,400-customer flood test needs a bigger door number.
+
+### Per-request queue timeout with timers, not `asyncio.wait_for`
+
+In `Batcher.submit`, each request gets a timer: `loop.call_later(queue_timeout, _expire, fut)`. If it fires, `_expire` sets `QueueTimeout` on the future (→ 504). When the batcher dispatches a batch, it cancels each entry's timer (`e[3].cancel()`), so a dispatched request can no longer time out. The obvious alternative, `asyncio.wait_for(fut, timeout)`, would be wrong: it cancels the future whenever the time runs out, including after the batch has already started, so the model would do the work and the result would be thrown away. Rule: **once dispatched, always finishes**. Timed-out entries still in the queue are skipped when a batch is formed (`fut.done()` is already true), so the model never computes them.
+
+**In simple words:** Each person in line gets a two-second egg timer. If it rings while they're still in line, they're sent home. The moment they step onto the bus, their timer is switched off, so nobody gets thrown off a moving bus. The lazy version would have kicked people off mid-ride, after the fuel was already spent.
+
+### The bug a review found: dead entries holding batch slots
+
+While the collected batch waited for the running batch to finish, some of its entries could time out. They still counted toward `max_batch_size`, so the top-up step thought the batch was fuller than it was and left live requests in the queue; those could then time out (504) behind dead ones. The fix (commit `b0ede2f`) drops finished entries right after the wait and before topping up, and the top-up also skips dead entries. It mattered exactly under overload, which is the only time requests time out, and when every batch slot counts. Covered by `test_requests_that_expire_while_waiting_do_not_take_batch_slots`.
+
+**In simple words:** Some people at the bus door had already gone home, but their seats were still counted as taken. So the driver left real passengers waiting in line, and some of them ran out of time too. Now the driver first checks who is actually still there, then fills the empty seats.
+
+### Redis result cache (`app/cache.py`)
+
+An optional cache (`FERRY_CACHE=1`, both modes) stores each prediction in Redis.
+- **Key:** `"ferry:" + sha256(...)` over three parts: model name, `model.version`, and the raw input bytes (text is `json.dumps`-ed, so the string `"4"` and the number `4` differ). Each part is length-prefixed, so two fields cannot run together and collide (for example "ab"+"c" vs "a"+"bc").
+- **Why the version is in the key:** new weights can give a different answer for the same input. `ResNet50.version` is the weights name (for example `IMAGENET1K_V2`), `DistilBert.version` is its model ID. Changing the model changes every key, so stale answers are never served.
+- **Checked before preprocessing**, on the raw input, so a hit skips decoding, the queue and the model. A hit returns `"cached": true` and `batch_size: 0` (no model call ran).
+- **TTL** `FERRY_CACHE_TTL_S` (default 3600 s), so entries expire on their own.
+- **Errors are never cached:** `cache.set` only runs after a successful inference.
+- **Fail-open:** any Redis error is logged and treated as a miss; a stored value that isn't valid JSON is also a miss (commit `a341031`), not a 500. The client uses 0.5 s socket and connect timeouts and no retries, so a Redis outage costs about half a second per cache call instead of hanging the request. A miss makes two calls (`get`, then `set` after inference), so during an outage a request can lose about 1 s in total. (If Redis is simply not running, the connection is refused at once and almost no time is lost; the 0.5 s case is a Redis that is unreachable or hung.)
+- **No request coalescing:** two identical requests arriving at the same time both miss and both run the model; only later ones hit.
+- **A hit never touches the queue**, so it cannot get 429 or 504.
+- **OFF in experiments:** the load tests reuse 50 images and 200 sentences, so with the cache on almost every request would be a hit and the numbers would measure Redis, not the model.
+
+**In simple words:** The kitchen keeps a notebook: "this exact photo, this exact model version, answer was cat". If the same order comes in, the answer is read from the notebook and nobody cooks. The model version is written next to each answer so that when the recipe changes, old answers aren't reused. If the notebook is lost (Redis down), the kitchen simply cooks as normal; at worst it wastes about a second per order looking for the notebook (half a second to read it, half a second to write the answer down). I keep the notebook switched off during speed tests, because my fake customers repeat the same few orders and the notebook would make the kitchen look impossibly fast.
+
+### The naive endpoint is now `async`, but behaves the same
+
+Phase 1's naive route was a plain `def` handler, which FastAPI runs in Starlette's thread pool. Phase 3 has one `async def predict` for both modes, because the cache client is async. The naive path now calls `run_in_threadpool(infer_naive_sync, ...)`, which is the same thread pool a plain `def` endpoint used. So requests still run in parallel, each with its own `predict([item])`, and the Phase 1 baseline is unchanged.
+
+**In simple words:** The receptionist now has to check the notebook first, which needs the "async" style. But the cooking is still handed to the same 40 kitchen helpers as before, so the baseline kitchen works exactly like it did.
+
+### Graceful shutdown
+
+On Ctrl+C or SIGTERM, Uvicorn stops accepting new connections and waits up to `--timeout-graceful-shutdown` seconds (30 in the README) for open requests to finish. The batcher is still running during this time, so queued requests are served normally. Then the lifespan shutdown runs `Batcher.stop()` for each model: a batch already executing finishes and returns 200; anything still queued or collected gets `BatcherStopped` → 503. The Redis client is closed last.
+
+Two honest caveats. First, with the 2 s queue timeout every queued request ends (200 or 504) within a few seconds, far inside the 30 s drain, so under real Uvicorn the queue is normally empty by the time `Batcher.stop()` runs; the 503 is a safety net, and the test reaches it by driving the lifespan by hand. Second, if the 30 s run out, Uvicorn cancels the still-open request tasks before the lifespan shutdown, so those clients see a dropped connection, not a 503. A second Ctrl+C forces exit and skips the lifespan shutdown altogether.
+
+**In simple words:** At closing time the door is locked, but everyone already inside still gets served for up to 30 seconds. After that, food already in the oven is still finished and served, and anyone still in line is told "sorry, we're closed". In practice the line is empty long before 30 seconds, because nobody is allowed to wait more than two seconds anyway.
+
+### Open-loop Locust users for overload (`loadtest/locustfile.py`)
+
+`ResnetOpenUser` and `DistilbertOpenUser` use `wait_time = constant_throughput(0.2)`: each user sends one request every 5 s regardless of how long the reply takes, so the arrival rate is users / 5 (1,000 users ≈ 200 req/s). This stays open loop only while responses take under 5 s; if one takes longer, that user sends its next request at once and briefly acts like a closed-loop user. In batched mode the 2 s queue timeout keeps responses well under 5 s (2 s of waiting plus one batch run), but that is not a hard guarantee: decoding before the queue is not timed, and naive mode has no timeout at all. Each Locust user also holds one open connection, so 1,000 users need Uvicorn's `--limit-concurrency` raised above 1,000, or the run measures Uvicorn's 503s instead of the queue. A closed loop cannot overload a server: each user waits for its reply, so a slower server automatically gets fewer requests. 429 is the expected overload answer, so it is marked as success and reported under its own name `"<path> [429]"`. Everything else non-2xx (5xx, other 4xx) and connection errors count as Locust failures.
+
+**In simple words:** The new fake customers arrive on a schedule, like a train timetable, whether or not the kitchen is keeping up. That is the only way to actually flood the kitchen. (If an answer takes longer than the timetable gap, that customer just comes straight back, so the schedule only holds while answers are reasonably fast.) Being told "line is full, come back" is counted as the system working correctly, not as a failure.
+
+### Why `run_baseline.py` overrides the new limits
+
+`scripts/run_baseline.py` sets `FERRY_MAX_QUEUE_SIZE=100000` and `FERRY_QUEUE_TIMEOUT_MS=600000` for its servers. Phase 1 and 2 numbers were measured with an unbounded queue; with the Phase 3 defaults, a rerun at 100 users would turn some requests into 429s and 504s and the old and new numbers could no longer be compared. It also passes `--limit-concurrency 512`, far above its users, as a safety net only. One catch: it copies the shell's environment, so a `FERRY_MAX_QUEUE_SIZE_<MODEL>` left set in the shell (for example `_RESNET50=24` from an overload run) still wins over the 100,000 for that model. Unset it before running baselines.
+
+**In simple words:** When I rerun the old speed tests, I switch the new "line is full" and "waited too long" rules off, so I'm still comparing like with like.
+
+### How Phase 3 is tested
+
+- **Batcher** (`tests/test_batcher.py`): full queue rejects immediately; a queued request times out while a dispatched one finishes; expired entries don't take batch slots.
+- **API** (`tests/test_api.py`): 429 with `Retry-After`, 504, 413 for uploads and text, the body limit enforced without Content-Length, deeply nested JSON is 400.
+- **Shutdown**: `test_shutdown_finishes_inflight_and_fails_queued` drives the app with `httpx.AsyncClient(transport=httpx.ASGITransport(app))` and enters `app.router.lifespan_context(app)` by hand, because `TestClient` tears down its event loop on exit and would kill the open requests. It checks the in-flight request gets 200 and the queued one 503.
+- **Cache** (`tests/test_cache.py`): `fakeredis` replaces Redis in memory (monkeypatching `app.cache.from_url`), covering hits in both modes, errors not cached, Redis outage never failing a request, key contents, and a corrupt stored value being a miss.
+- **Models** (`tests/test_models.py`): the explicit pixel limit and that a decompression bomb is refused.
+
+**In simple words:** For each new rule there is a small test that sets up the exact bad situation (full line, slow line, giant upload, closing time, notebook missing) and checks the server answers the right way. A fake Redis in memory means no real Redis is needed to test.
+
+### Shed load before doing work
+
+Looking at the code path behind the first overload run, rejecting still cost work: `infer_batched` decoded the image or tokenized the text first and only then tried `submit`, so every 429 (about 12,000 per DistilBERT run at 280 req/s) had paid for preprocessing that was thrown away. This was reasoned from the code, not profiled. Commit `7a253af` added `Batcher.full()`, and `infer_batched` now checks it before preprocessing: if this model's queue is full, it answers 429 at once. `full()` is only a cheap early check, not the real one. Preprocessing runs in a thread (`asyncio.to_thread`) and the event loop serves other requests meanwhile, so the queue can fill between the check and `submit`. That race is why `submit`'s `put_nowait` stays the authoritative check, and a `QueueFull` there still becomes 429.
+
+**In simple words:** Before, the doorman took each customer's coat, read their whole order, and only then said "sorry, the line is full". Now he looks at the line first and turns people away before doing anything for them. But while he is taking one customer's coat, the line can fill up, so the final check at the line itself still stays: a quick glance first, the real check last.
+
+### Sizing the queue from throughput and timeout
+
+A queue bound is really a time bound. A request admitted at the back waits for the batch that is running, the batch being collected (up to `max_batch_size` each, taken out of the queue already) and every request queued ahead of it. For overload to be answered with 429 rather than 504, all of that must finish within the queue timeout: `queue size + 2 x batch size <= throughput (req/s) x timeout (s)`. The "2 x batch" is the running batch plus the one being collected. The rule is slightly conservative: the timer stops when the request's own batch is dispatched, so its own batch (counted inside the queue size) only has to start, not finish. For ResNet-50 on my laptop, about 20 req/s under overload, a 2 s timeout and batch 8: 20 x 2 - 16 = 24. The shared default of 64 is about 3 s of ResNet work, so requests at the back timed out (about 23% 504s). `FERRY_MAX_QUEUE_SIZE_<MODEL>` sets a per-model bound (for example `FERRY_MAX_QUEUE_SIZE_RESNET50=24`), and `/health` reports the bound each model uses under `max_queue_sizes`, so the benchmark runner records what was actually used (`38fd604`). DistilBERT has room at 64: even at its overload rate of about 84 req/s, 84 x 2 - 16 = 152. The default stays 64 because throughput depends on the machine.
+
+**In simple words:** The line should only be as long as the bus can clear before the two-second timer rings. If the bus carries about 20 people a second and nobody may wait more than 2 seconds, that is 40 people, minus the 8 on the bus and the 8 at the door, so the line should hold 24. With a line of 64, the people at the back always ran out of time. A slow bus needs a short line; a fast bus can have a long one.
+
+### Benchmark traps found: `--limit-concurrency` and keep-alive
+
+Two server settings had to change before the overload test measured the queue rather than Uvicorn:
+- `--limit-concurrency` counts open connections, not only running requests, and each Locust user keeps one connection open. A 25 s DistilBERT probe at 1,400 users with the old 512 got 4,402 Uvicorn 503s out of 7,000 requests. The overload runs used `--limit-concurrency 4096`.
+- Uvicorn's default keep-alive timeout is 5 s, the same as each open-loop user's send period. The server closed idle connections just as clients reused them: a 30 s probe got 117 connection resets/aborts out of 8,383 requests, in bursts. With `--timeout-keep-alive 30` there were none, and the README server command now uses it (`9772cb0`). Real clients would see this less, but any client reusing a connection idle for about 5 s can hit it.
+
+The lesson: before trusting an overload number, check which layer produced each error. A run full of 503s or resets measures the web server's settings, not my batcher.
+
+**In simple words:** My first flood tests were partly measuring the building, not the kitchen. The door counted people sitting quietly at tables, so it shut on customers who were never even ordering. And the waiter cleared a table after exactly 5 seconds of nobody ordering, which was exactly when each customer was about to order again, so some orders were dropped mid-sentence. I raised the door number and made the waiter wait 30 seconds, and then the test measured the kitchen.
+
+### Results: overload at 2x (Experiment 4)
+
+Setup: batched server (batch 8, wait 5 ms, 10 torch threads), open loop at about 2x the batched max throughput: about 280 req/s for DistilBERT (1,400 users) and about 45 req/s for ResNet-50 (225 users). Limits on means the real defaults (queue 64, timeout 2 s), except the ResNet re-run with queue 24; limits off means queue 100,000 and timeout 600 s. A fresh server per run, 30 s warm-up, 60 s measured, `scripts/run_overload.py`. Full tables in `results/README.md`.
+
+| run | 200/s | 429 | 504 | p50 / p99 of 200s (s) |
+|---|---|---|---|---|
+| ResNet, queue 64, first run (2 runs) | 20.8, 19.4 | 794, 838 | 597, 638 (about 23%) | 1.9 / 2.5-2.6 |
+| ResNet, queue 24, re-run (2 runs) | 22.0, 19.9 | 1,359, 1,485 | 0, 0 | 1.4-1.7 / 2.1-2.3 |
+| DistilBERT, queue 64, first run (2 runs) | 67.6, 83.5 | 12,687, 11,792 | 0, 0 | 0.54-0.79 / 1.0-1.9 |
+| DistilBERT, queue 64, re-run with shed-before-preprocess (2 runs) | 83.4, 86.3 | 11,794, 11,620 | 0, 0 | 0.47-0.50 / 0.89-0.95 |
+| limits off: DistilBERT / ResNet | 97.6 / 16.3 | 0 | 0 | 12.0 / 17.0 and 12.0 / 15.0 |
+
+What it shows:
+- The server never crashed: no 5xx, no connection errors, `/health` ok after every run.
+- First run: DistilBERT met the Phase 3 goal (every answer 200 or 429). ResNet did not: about 23% got 504, because a full queue of 64 takes about 3 s to drain at about 20 req/s, longer than the 2 s timeout. That led to the sizing rule above.
+- Re-run with `FERRY_MAX_QUEUE_SIZE_RESNET50=24`: 0 of 5,352 ResNet requests got 504, the 200 rate did not drop, and p50 fell. p99 of the 200s is 2.1-2.3 s, above the 2 s timeout. That is not a contradiction: the timer covers only the wait in the queue, while the 200's latency also includes preprocessing and the request's own batch run (about 0.4 s for 8 images at 20 req/s). How much margin the queue wait has was not measured; 24 held in these two runs only.
+- DistilBERT after shed-before-preprocess: 83.4 and 86.3 req/s vs 67.6 and 83.5 before. The new runs agree more closely, but the old repeat already reached 83.5, so with two runs each this is **not a clear improvement**. It is still far below the closed-loop max of about 140 req/s.
+- Limits off: nothing was rejected, but every request waited 12-17 s. Once replies take longer than the 5 s send period, each user sends again as soon as it gets an answer, so the test turns into a closed loop and 2x load was never reached (98 and 16.5 req/s arrived). These rows show what an unbounded queue costs in latency, not behavior at 2x.
+
+The cache was measured separately against a real Redis; see the next section.
+
+**In simple words:** I flooded the restaurant with twice as many customers as it can serve. It never fell over. The text kitchen turned the extra people away politely. The photo kitchen let too many people into a long line, and about a quarter of them waited too long and were sent home with nothing; after I shortened that line to 24, nobody was sent home after waiting in either of my two test runs; the extra people were turned away at the door instead. Checking the line before taking anyone's coat didn't clearly speed up the text kitchen; two runs each are not enough to claim it. And with no line limit at all, everybody got served, but 12 to 17 seconds late, which is the whole reason the limits exist.
+
+### Results: the cache against a real Redis
+
+Setup: batched server, Redis 7 in Docker (bound to 127.0.0.1), 10 closed-loop users, a fresh server and an empty Redis per run, 3 runs each with the cache off and on, medians reported. The workload (`CacheUser` in `loadtest/locustfile.py`) repeats an earlier input 25% of the time and otherwise sends a new unique one (a tag on the sentence, a few random bytes after the JPEG end marker), so the hit ratio comes from the repeat rate, not from the small test set. 25% is an assumed rate, not a measured one. Runner `scripts/run_cache.py`; full table in `results/README.md`.
+
+| model | cache | req/s | hit ratio | p50 / p95 all (ms) | hit p50 (ms) | miss p50 (ms) |
+|---|---|---|---|---|---|---|
+| DistilBERT | off / on | 96.1 / 116.5 (1.21x) | 24.4% | 100 / 130 vs 110 / 130 | 5 | 100 vs 110 |
+| ResNet-50 | off / on | 20.4 / 24.3 (1.19x) | 23.8% | 480 / 590 vs 510 / 620 | 10 | 480 vs 520 |
+
+What it shows:
+- The hit ratio matched the repeat rate, and a hit takes 5-10 ms against 100-500 ms for a model call.
+- Throughput rose about 20% (the ceiling for 24% hits, if hits cost nothing and misses ran as fast as before, is 1 / 0.76 = 1.32x). It fell short because the server answered about 8-9% fewer misses per second with the cache on (DistilBERT 96 -> 88, ResNet 20.4 -> 18.5), so misses also took longer (+10 and +40 ms at p50). Likely causes, not separated: two Redis calls per miss through Docker's port forwarding, and Docker using about 42% of a core (9% with the cache off) on cores not pinned away from the server.
+- The median and p95 over all requests did not improve: at 24% hits the median request is still a miss. A cache with a low hit ratio speeds up repeats and total throughput, not new inputs.
+- One run is unexplained: the first ResNet cache-on run gave no gain (20.9 req/s, 20.9% hits, miss p95 860 ms); the median includes it.
+- One Redis timeout in about 25,000 measured cache-on requests plus warm-ups (it fell in a warm-up), served as a miss.
+- A bug only a real Redis could show: the default URL was `redis://localhost:6379/0`. On Windows, `localhost` tried IPv6 first and took about 2 s to fall back, past the 0.5 s timeout, so every call failed open: 0 hits, about 1.1 s per request, and no error except a log warning. The default is now `127.0.0.1`, and the server now logs an error at startup if it cannot reach Redis. Fail-open hid the problem; the hit ratio exposed it.
+
+**In simple words:** I let a quarter of the customers order exactly what someone ordered before. The notebook answered those in 5 to 10 thousandths of a second instead of cooking for a tenth to half a second, and the kitchen served about 20% more people in total, a bit less than it could have, probably because checking the notebook slowed the cooks down a little for everyone else. But a typical customer did not get served faster, because three out of four still had something new that had to be cooked, and their food now took slightly longer. The first try found nothing in the notebook at all: the kitchen was looking for it at the wrong address, gave up after half a second, and quietly cooked everything. The fix was writing the exact address down.
+
+---
+
+## Quick interview answers (so far)
+
+- **"Why not just use Triton or Ray Serve?"** They already do dynamic batching; I built my own to understand the mechanics, then modelled the design on theirs (size-or-timeout, max queue delay).
+- **"Why run inference off the event loop?"** A blocking model call on the loop would freeze every other request, including health checks.
+- **"Why one inference thread per model?"** Two concurrent batches would fight over the same cores; one worker using all torch threads is cleaner.
+- **"Why preprocess before queueing?"** Decoding in the batcher serialises it and makes the batcher the bottleneck.
+- **"Why p99 and not average?"** Averages hide the slow tail that real users feel.
+- **"Did batching help?"** Depends on the model and hardware: +25% for DistilBERT, −20% for ResNet-50 on CPU, with repeated runs and a tuned baseline.
+- **"What went wrong along the way?"** Benchmarks invalidated by battery power and busy cores; fixed with core pinning, a preflight check, repeats and medians.
+- **"What happens when traffic exceeds capacity?"** In batched mode, a bounded queue per model (64 by default, 24 for ResNet-50 on my laptop via `FERRY_MAX_QUEUE_SIZE_RESNET50`) sheds the excess with 429 + `Retry-After`, and a 2 s queue timeout returns 504, so accepted requests stay fast instead of everyone getting slower forever.
+- **"Why not `asyncio.wait_for` for the timeout?"** It would cancel requests whose batch is already running and throw away computed results. Per-request timers are cancelled at dispatch: once dispatched, always finishes.
+- **"How do you protect the server from bad input?"** Size caps checked on Content-Length and on bytes actually received (413), a Pillow pixel limit against decompression bombs (hard error above 50 MP), nested-JSON `RecursionError` as 400, and `--limit-concurrency 512`.
+- **"What's in your cache key and why?"** sha256 of length-prefixed model name, model version and raw input. The version makes a model update invalidate old answers; checking before preprocessing makes a hit skip all work.
+- **"What if Redis goes down?"** Fail-open: 0.5 s timeouts, no retries, every error is a miss. The cache can never fail a request; at worst a miss loses about 1 s (a timed-out `get` plus a timed-out `set`).
+- **"Did the cache help?"** With 25% repeated inputs against a real Redis: hit ratio about 24%, hits in 5-10 ms, about 20% more throughput, but median latency not improved because most requests are still new (misses got slightly slower). It also caught a Windows `localhost` (IPv6 first, about 2 s) bug that made every cache call fail open.
+- **"Why is the cache off in your benchmarks?"** The load test repeats a small input set, so everything would be a hit and I'd be measuring Redis.
+- **"How does shutdown work?"** Uvicorn stops accepting and drains open requests for up to 30 s (the 2 s queue timeout means the queue empties well before that); then the batcher finishes the running batch and returns 503 to anything still queued.
+- **"Why open-loop load for overload tests?"** A closed loop slows down with the server and can never overload it; fixed arrival rate can.
+- **"What happened at 2x overload?"** The server never crashed and gave no 5xx. DistilBERT answered every request with 200 or 429. ResNet-50 first gave about 23% 504s because its queue of 64 was about 3 s of work against a 2 s timeout; with a queue of 24 it gave 0 504s in two runs. Without limits, everyone waited 12-17 s.
+- **"How did you size the queue?"** `queue + 2 x batch <= throughput x timeout`: a request at the back waits for the running batch, the batch being collected and the queue. ResNet: 20 req/s x 2 s - 16 = 24, set per model with `FERRY_MAX_QUEUE_SIZE_RESNET50`. It is slightly conservative, since a request's own batch only has to start before its timer stops.
+- **"Why check for a full queue before preprocessing, and why check again?"** So a 429 doesn't pay for decoding or tokenizing. Preprocessing runs in a thread and the queue can fill meanwhile, so `put_nowait` in `submit` stays the real check.
+- **"Did shedding before preprocessing help?"** Not clearly: DistilBERT 200/s went from 67.6 and 83.5 to 83.4 and 86.3. Two runs each, overlapping ranges, so I don't claim it.
+- **"Any benchmark surprises?"** `--limit-concurrency` counts idle keep-alive connections (4,402 of 7,000 requests got Uvicorn 503s at 512), and a 5 s keep-alive equal to the users' 5 s send period caused connection resets; fixed with 4096 and `--timeout-keep-alive 30`.

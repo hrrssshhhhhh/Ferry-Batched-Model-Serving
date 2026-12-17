@@ -54,14 +54,21 @@ def preflight(cores: list[int]) -> bool:
     return plugged
 
 
-def start_server(cores: list[int], serial: bool, torch_threads: int, mode: str = "naive"):
+def start_server(cores: list[int], serial: bool, torch_threads: int, mode: str = "naive",
+                 max_queue: int = 100000, queue_timeout_ms: int = 600000, limit_concurrency: int = 512):
     env = {**os.environ, "FERRY_TORCH_THREADS": str(torch_threads), "FERRY_MODE": mode,
-           "FERRY_MAX_BATCH_SIZE": "8", "FERRY_MAX_WAIT_MS": "5"}
+           "FERRY_MAX_BATCH_SIZE": "8", "FERRY_MAX_WAIT_MS": "5",
+           # Phases 1-2 were measured with an unbounded queue (ResNet p50 was 5.5 s at 100 users); keep
+           # reruns comparable instead of turning them into 429/504s under the Phase 3 defaults.
+           "FERRY_MAX_QUEUE_SIZE": str(max_queue), "FERRY_QUEUE_TIMEOUT_MS": str(queue_timeout_ms)}
     env.pop("FERRY_SERIAL", None)
     if serial:
         env["FERRY_SERIAL"] = "1"
     psutil.Process().cpu_affinity(cores)  # children inherit affinity
-    proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", "8000", "--log-level", "warning"],
+    proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", "8000", "--log-level", "warning",
+                             # 512 is far above the <=100 closed-loop users: a safety net only. Every open
+                             # connection counts, so open-loop overload runs with more users pass a higher limit.
+                             "--limit-concurrency", str(limit_concurrency)],
                             cwd=ROOT, env=env)
     for _ in range(120):
         try:
@@ -72,11 +79,12 @@ def start_server(cores: list[int], serial: bool, torch_threads: int, mode: str =
     raise RuntimeError("server did not start")
 
 
-def locust(user_class: str, users: int, seconds: int, prefix: Path, cores: list[int]):
+def locust(user_class: str, users: int, seconds: int, prefix: Path, cores: list[int], spawn_rate: float | None = None,
+           check: bool = True):
     psutil.Process().cpu_affinity(cores)
     subprocess.run([sys.executable, "-m", "locust", "-f", "loadtest/locustfile.py", "--headless", "--host", URL,
-                    "-u", str(users), "-r", str(users), "--run-time", f"{seconds}s", "--csv", str(prefix),
-                    "--only-summary", user_class], cwd=ROOT, check=True)
+                    "-u", str(users), "-r", str(spawn_rate or users), "--run-time", f"{seconds}s", "--csv", str(prefix),
+                    "--only-summary", user_class], cwd=ROOT, check=check)
 
 
 def machine() -> dict:

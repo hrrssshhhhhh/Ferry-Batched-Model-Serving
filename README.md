@@ -14,8 +14,12 @@ uv run pytest
 Start the server (loads both models at startup):
 
 ```bash
-uv run uvicorn app.main:app --port 8000
+uv run uvicorn app.main:app --port 8000 --limit-concurrency 512 --timeout-graceful-shutdown 30 --timeout-keep-alive 30
 ```
+
+`--timeout-keep-alive 30`: Uvicorn's default closes a connection idle for 5 s, so a client that reuses a connection after about 5 s (like the open-loop load test, one request per user every 5 s) races the close and sees connection resets.
+
+`--limit-concurrency 512` makes Uvicorn answer 503 once 512 connections are open (idle keep-alive ones included) or 512 requests are running, before our code runs. That is far above the 100 users of the closed-loop benchmarks, but each Locust user holds its own connection, so open-loop runs with more than about 500 users need it raised (for example `--limit-concurrency 2048` for 1,000 users). On Ctrl+C / SIGTERM Uvicorn stops accepting, waits up to `--timeout-graceful-shutdown` seconds for open requests (queued ones included, since the batcher is still running), then shuts the batcher down: a batch already executing always finishes and returns 200; anything still queued at that point gets 503. With the 2 s queue timeout the queue is normally empty long before 30 s; if the 30 s do run out, Uvicorn cancels the still-open requests first, and those clients see a closed connection rather than a 503.
 
 ```bash
 curl -F "file=@cat.jpg" localhost:8000/predict/resnet50
@@ -26,3 +30,34 @@ curl localhost:8000/health
 `FERRY_MODE=batched` (default) groups concurrent requests into one model call; `FERRY_MODE=naive` runs one call per request. Batched mode tunes with `FERRY_MAX_BATCH_SIZE` (default 8) and `FERRY_MAX_WAIT_MS` (default 5). Run batched with `FERRY_TORCH_THREADS` = server cores (one inference thread uses them all) and naive with `FERRY_TORCH_THREADS=1`.
 
 Set `FERRY_SERIAL=1` (naive mode) to run one model call at a time, and `FERRY_TORCH_THREADS=N` to fix PyTorch's thread count.
+
+Reliability settings (batched mode; each model has its own queue):
+
+- `FERRY_MAX_QUEUE_SIZE` (default 64): requests allowed to wait per model. When full the server answers 429 with `Retry-After: 1` at once instead of queueing forever.
+- `FERRY_MAX_QUEUE_SIZE_<MODEL>` (e.g. `FERRY_MAX_QUEUE_SIZE_RESNET50`, `FERRY_MAX_QUEUE_SIZE_DISTILBERT`; not set by default): overrides `FERRY_MAX_QUEUE_SIZE` for that model only. `/health` lists the bound each model uses under `max_queue_sizes`.
+- `FERRY_QUEUE_TIMEOUT_MS` (default 2000): a request still waiting this long after it was queued gets 504 and never runs. Once its batch has started it always finishes.
+
+The real bound per model is therefore 64 queued, plus up to `FERRY_MAX_BATCH_SIZE` already taken out of the queue into the batch being collected, plus the batch currently running. Naive mode has none of these limits (only `--limit-concurrency`).
+
+Sizing the queue: a request admitted at the back waits for the running batch, the batch being collected and everything queued ahead of it. To have overload answered with 429 rather than 504, keep `queue size + 2 x FERRY_MAX_BATCH_SIZE <= model throughput (req/s) x queue timeout (s)`. On the benchmark laptop ResNet-50 serves about 20 req/s under overload, so 20 x 2 - 16 = 24 (`FERRY_MAX_QUEUE_SIZE_RESNET50=24`); the shared default of 64 gave about 23% 504s at 2x load. DistilBERT (about 84 req/s under overload) has room to spare at 64: 84 x 2 - 16 = 152. The default stays 64 because throughput depends on the machine. A full queue is refused before the input is decoded or tokenized, so a 429 costs little work.
+
+Result cache (both modes, OFF by default; keep it off for benchmarks, since repeated load-test inputs would all be hits):
+
+- `FERRY_CACHE=1` turns it on; `FERRY_REDIS_URL` (default `redis://127.0.0.1:6379/0`, not `localhost`: on Windows that tries IPv6 first and stalls about 2 s, longer than the 0.5 s Redis timeout, so every cache call fails open); `FERRY_CACHE_TTL_S` (default 3600).
+- Key: sha256 of model name + model version + raw input, checked before preprocessing. Responses carry `"cached": true/false`; a hit reports `batch_size: 0`. If Redis is down the server logs a warning and serves uncached (and logs an error at startup if it cannot reach Redis, so a wrong URL is not silent); Redis calls time out after 0.5 s with no retries, and a miss makes two calls (get, then set), so an outage can add up to about 1 s per request. `/health` shows `"cache"`.
+
+Input limits: uploads (the whole multipart body) up to 5 MiB, text up to 2,000 characters (JSON body up to 64 KiB); both are checked against Content-Length and against the bytes actually received. Pillow's `MAX_IMAGE_PIXELS` is set to 25 MP: images between 25 and 50 megapixels only log a `DecompressionBombWarning` and are processed; images over 50 megapixels are refused with 400.
+
+Status codes from `/predict/{model}`:
+
+| Code | Meaning |
+|------|---------|
+| 200 | Prediction (or cache hit) |
+| 400 | Bad input: not JSON / multipart, missing field, undecodable or over-50-MP image, empty text |
+| 404 | Unknown model |
+| 413 | Upload over 5 MiB, JSON body over 64 KiB, or text over 2,000 characters |
+| 429 | Queue full; retry after `Retry-After` seconds |
+| 503 | Server shutting down, or Uvicorn's `--limit-concurrency` reached |
+| 504 | Waited longer than `FERRY_QUEUE_TIMEOUT_MS` in the queue |
+
+Overload load test: `ResnetOpenUser` / `DistilbertOpenUser` in `loadtest/locustfile.py` send one request per user every 5 s regardless of server speed (open loop; arrival rate = users / 5). Every non-200 answer is reported under its own name `"<path> [<status>]"` (`[0]` = connection error), so the plain `"<path>"` row holds only 200s. 429s are not failures, so Locust's failure count is every other non-200 plus connection errors.

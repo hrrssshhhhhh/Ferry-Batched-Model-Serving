@@ -18,3 +18,24 @@ def test_parse_cores():
     assert parse_cores("0-9") == list(range(10))
     assert parse_cores("10-11") == [10, 11]
     assert parse_cores("3") == [3]
+
+
+OVERLOAD_CSV = """Type,Name,Request Count,Failure Count,Median Response Time,Average Response Time,Min Response Time,Max Response Time,Average Content Size,Requests/s,Failures/s,50%,66%,75%,80%,90%,95%,98%,99%,99.9%,99.99%,100%
+POST,/predict/x,100,0,50,50,1,90,1,1,0,50,60,60,70,80,90,90,95,95,95,95
+POST,/predict/x [429],40,0,2,2,1,9,1,1,0,2,2,2,2,2,2,2,2,2,2,2
+POST,/predict/x [504],5,5,2000,2000,1,9,1,1,0,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000
+POST,/predict/x [503],2,2,1,1,1,1,1,1,0,1,1,1,1,1,1,1,1,1,1,1
+POST,/predict/x [0],3,3,1,1,1,1,1,1,0,1,1,1,1,1,1,1,1,1,1,1
+POST,/predict/x [400],1,1,1,1,1,1,1,1,0,1,1,1,1,1,1,1,1,1,1,1
+,Aggregated,151,11,5,5,1,9,1,2.515,0,5,6,6,7,8,12,12,15,15,15,15
+"""
+
+
+def test_parse_status_splits_by_status(tmp_path):
+    from scripts.run_overload import parse_status
+
+    f = tmp_path / "x_stats.csv"
+    f.write_text(OVERLOAD_CSV)
+    assert parse_status(f) == {"n_200": 100, "n_429": 40, "n_504": 5, "n_5xx_other": 2, "n_conn_err": 3, "n_other": 1,
+                               "p50_200_ms": 50.0, "p95_200_ms": 90.0, "p99_200_ms": 95.0,
+                               "req_per_s": 2.52, "n_total": 151}

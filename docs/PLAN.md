@@ -131,13 +131,15 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 
 ### Phase 3 — Reliability: backpressure, timeouts, cache (week 3)
 
-- [ ] Bounded queue (`max_queue_size`): when full, return HTTP 429 with a `Retry-After` header instead of queueing forever
-- [ ] Requests that never reach your code also need limits: start Uvicorn with `--limit-concurrency`, cap the upload size (for example 5 MB images, 2,000-character text), and set Pillow's `Image.MAX_IMAGE_PIXELS` so an oversized image cannot exhaust memory
-- [ ] Per-request timeout: a request that waits too long in the queue gets 504 and is skipped. It can only be dropped while still queued; once its batch is running it finishes. When forming a batch, skip any request whose future is already cancelled or done
-- [ ] Redis result cache keyed by a hash of model name + version + input; return cached results instantly. Add a setting to turn it off: the cache stays OFF in all five experiments, because repeated load-test inputs would turn every request into a cache hit and inflate the numbers. Measure the cache in its own small run (hit ratio and latency with a realistic repeat rate)
-- [ ] Graceful shutdown: finish in-flight batches before the server stops
+- [x] Bounded queue (`max_queue_size`): when full, return HTTP 429 with a `Retry-After` header instead of queueing forever
+- [x] Requests that never reach your code also need limits: start Uvicorn with `--limit-concurrency`, cap the upload size (for example 5 MB images, 2,000-character text), and set Pillow's `Image.MAX_IMAGE_PIXELS` so an oversized image cannot exhaust memory
+- [x] Per-request timeout: a request that waits too long in the queue gets 504 and is skipped. It can only be dropped while still queued; once its batch is running it finishes. When forming a batch, skip any request whose future is already cancelled or done
+- [x] Redis result cache keyed by a hash of model name + version + input; return cached results instantly. Add a setting to turn it off: the cache stays OFF in all five experiments, because repeated load-test inputs would turn every request into a cache hit and inflate the numbers. Measure the cache in its own small run (hit ratio and latency with a realistic repeat rate)
+- [x] Graceful shutdown: finish in-flight batches before the server stops
 
 **Done when:** at 2× the max load the server answers every request with 200 or 429 and never crashes.
+
+**Status (Dec 17, 2026):** met for the batched server. Open-loop runs at 2× max throughput (DistilBERT ~280 req/s, queue 64; ResNet-50 ~45 req/s, queue 24), two runs each: 0 crashes, 0 5xx, 0 connection errors, 0 504s, every answer 200 or 429. The first run with ResNet at queue 64 gave ~23% 504s; the fix was a per-model bound sized by `queue + 2 × batch ≤ throughput × timeout` (the re-run also included 429-before-preprocessing, which showed no clear gain). Redis cache measured against a real Redis 7 (Docker, 10 users, 25% repeated inputs, 3 runs each, medians): hit ratio ~24%, hits 5-10 ms, throughput ~1.2x for both models, p50/p95 of all requests not improved, slightly worse (most are still misses, and misses got about 8-10% slower at p50). The run found that the `localhost` default made every cache call fail open on Windows; it is now `127.0.0.1`. Details in `results/README.md`.
 
 ### Phase 4 — Faster models + live model swap (weeks 4–5)
 
