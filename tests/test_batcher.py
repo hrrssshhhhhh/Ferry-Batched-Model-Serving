@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from app.batcher import Batcher, BatcherStopped
+from app.batcher import Batcher, BatcherStopped, QueueFull, QueueTimeout
 from app.models.base import Model
 
 
@@ -198,3 +198,39 @@ def test_pending_batch_keeps_filling_while_model_is_busy():
 
     run(with_batcher(m, 8, 10, body))
     assert m.batch_sizes == [1, 3]
+
+
+def test_full_queue_rejects_immediately():
+    async def main():
+        b = Batcher(EchoModel(), 8, 50, max_queue_size=2)
+        b.start()
+        tasks = [asyncio.create_task(b.submit(i)) for i in range(3)]  # all enqueue before the loop drains any
+        res = await asyncio.gather(*tasks, return_exceptions=True)
+        await b.stop()
+        return res
+
+    res = run(main())
+    assert res[0][0] == {"value": 0} and res[1][0] == {"value": 1}
+    assert isinstance(res[2], QueueFull)
+
+
+def test_queued_request_times_out_but_dispatched_one_finishes():
+    m = EchoModel(delay=0.3)
+
+    async def main():
+        b = Batcher(m, 1, 0, queue_timeout_ms=100)
+        b.start()
+        running = asyncio.create_task(b.submit(1))
+        await asyncio.sleep(0.02)  # item 1 dispatched; runs 0.3 s, longer than the timeout
+        start = time.perf_counter()
+        with pytest.raises(QueueTimeout):
+            await b.submit(2)  # stuck behind item 1
+        waited = time.perf_counter() - start
+        first = await running
+        await b.stop()
+        return first, waited
+
+    first, waited = run(main())
+    assert first[0] == {"value": 1}  # dispatched before its deadline, so it kept its result
+    assert waited < 0.25  # failed at its own deadline, not when the model freed up
+    assert m.batch_sizes == [1]  # the timed-out item never ran
