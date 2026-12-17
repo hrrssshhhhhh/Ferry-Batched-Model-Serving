@@ -30,7 +30,7 @@ class OpenUser(HttpUser):
     server gets, so total arrival rate = users / 5 (for 200 req/s use -u 1000). It stays open loop as
     long as responses take under 5 s, which the server's 2 s queue timeout keeps true.
     429 is the expected overload answer: counted under its own name "<path> [429]" and not a
-    failure, so the failure count means only 5xx and connection errors."""
+    failure, so failures are every other non-2xx (5xx, any 4xx) and connection errors."""
 
     abstract = True
     wait_time = constant_throughput(0.2)

@@ -57,3 +57,10 @@ def test_threads_env(monkeypatch):
 
 def test_resnet_sets_an_explicit_pixel_limit():
     assert Image.MAX_IMAGE_PIXELS == 25_000_000  # set on import of app.models.resnet
+
+
+def test_resnet_refuses_decompression_bomb():
+    buf = io.BytesIO()
+    Image.new("1", (8000, 8000)).save(buf, "PNG")  # 64 MP in ~8 KB, over the 50 MP hard limit
+    with pytest.raises(ValueError):
+        ResNet50().preprocess(buf.getvalue())

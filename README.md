@@ -39,18 +39,18 @@ Result cache (both modes, OFF by default; keep it off for benchmarks, since repe
 - `FERRY_CACHE=1` turns it on; `FERRY_REDIS_URL` (default `redis://localhost:6379/0`); `FERRY_CACHE_TTL_S` (default 3600).
 - Key: sha256 of model name + model version + raw input, checked before preprocessing. Responses carry `"cached": true/false`; a hit reports `batch_size: 0`. If Redis is down the server logs a warning and serves uncached. `/health` shows `"cache"`.
 
-Input limits: uploads (the whole multipart body) up to 5 MB, text up to 2,000 characters (JSON body up to 64 KB); both are checked against Content-Length and against the bytes actually received. Images over 50 megapixels are refused.
+Input limits: uploads (the whole multipart body) up to 5 MB, text up to 2,000 characters (JSON body up to 64 KB); both are checked against Content-Length and against the bytes actually received. Images over 50 megapixels are refused with 400.
 
 Status codes from `/predict/{model}`:
 
 | Code | Meaning |
 |------|---------|
 | 200 | Prediction (or cache hit) |
-| 400 | Bad input: not JSON / multipart, missing field, undecodable image, empty text |
+| 400 | Bad input: not JSON / multipart, missing field, undecodable or over-50-MP image, empty text |
 | 404 | Unknown model |
 | 413 | Upload over 5 MB or text over 2,000 characters |
 | 429 | Queue full; retry after `Retry-After` seconds |
 | 503 | Server shutting down, or Uvicorn's `--limit-concurrency` reached |
 | 504 | Waited longer than `FERRY_QUEUE_TIMEOUT_MS` in the queue |
 
-Overload load test: `ResnetOpenUser` / `DistilbertOpenUser` in `loadtest/locustfile.py` send one request per user every 5 s regardless of server speed (open loop; arrival rate = users / 5). 429s are reported under `"<path> [429]"` and are not failures, so Locust's failure count is only 5xx and connection errors.
+Overload load test: `ResnetOpenUser` / `DistilbertOpenUser` in `loadtest/locustfile.py` send one request per user every 5 s regardless of server speed (open loop; arrival rate = users / 5). 429s are reported under `"<path> [429]"` and are not failures, so Locust's failure count is every other non-2xx (5xx, and any 4xx) plus connection errors.
