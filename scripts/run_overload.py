@@ -5,6 +5,8 @@ measures 60 s, then checks the server is still alive and /health answers.
 Usage: uv run python -m scripts.run_overload [--models distilbert,resnet50] [--users distilbert=1400,resnet50=225]
          [--limits on,off,on] [--server-cores 0-9] [--locust-cores 10-11]
          [--limit-concurrency 4096] [--keep-alive 30] [--out overload.csv]
+Per-model queue bound: set FERRY_MAX_QUEUE_SIZE_<MODEL> (e.g. FERRY_MAX_QUEUE_SIZE_RESNET50=24) in the environment;
+it overrides both limit modes, so use it only with --limits on. The max_queue column is read back from /health.
 Arrival rate = users / 5 (OpenUser sends one request per user every 5 s). Same preflight as run_baseline.py.
 """
 import csv
@@ -98,7 +100,8 @@ def main():
                     health_ok = json.load(urllib.request.urlopen(URL + "/health", timeout=10))["status"] == "ok"
                 except OSError:
                     health_ok = False
-                rows.append({"model": model, "limits": lim, "max_queue": q, "queue_timeout_ms": t, "users": u,
+                rows.append({"model": model, "limits": lim, "max_queue": health["max_queue_sizes"][model],
+                             "queue_timeout_ms": t, "users": u,
                              "target_req_per_s": u / 5, **parse_status(RAW / f"{tag}_stats.csv"),
                              "server_alive": alive, "health_ok": health_ok, "server_rss_mb": rss,
                              "limit_concurrency": limit_concurrency, "keep_alive_s": keep_alive_s, "docker_cpu_pct": docker_pct,
