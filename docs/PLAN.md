@@ -139,6 +139,8 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 
 **Done when:** at 2× the max load the server answers every request with 200 or 429 and never crashes.
 
+**Status (Dec 17, 2026):** met for the batched server. Open-loop runs at 2× max throughput (DistilBERT ~280 req/s, queue 64; ResNet-50 ~45 req/s, queue 24), two runs each: 0 crashes, 0 5xx, 0 connection errors, 0 504s, every answer 200 or 429. The first run with ResNet at queue 64 gave ~23% 504s; the fix was 429 before preprocessing plus a per-model bound sized by `queue + 2 × batch ≤ throughput × timeout`. The Redis cache is implemented and tested against fakeredis only; the real-Redis measurement waits for Docker (WSL not installed yet). Details in `results/README.md`.
+
 ### Phase 4 — Faster models + live model swap (weeks 4–5)
 
 - [ ] Export ResNet-50 to ONNX with `torch.onnx.export` and DistilBERT with Hugging Face Optimum. Keep the batch dimension dynamic: use `dynamic_axes` with the classic exporter, or `dynamic_shapes` with `dynamo=True`; pick one exporter and stick with it
