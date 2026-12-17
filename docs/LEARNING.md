@@ -280,9 +280,9 @@ Every input is capped before it can cost real work:
 - `read_body` checks the `Content-Length` header first, but also counts the bytes as they stream in, because Content-Length can lie or be missing (chunked uploads). The multipart form is then parsed from those already-capped bytes, not from the raw stream, and the form is closed afterwards because uploads over 1 MiB spool to temp files.
 - A small compressed image can decode into a huge bitmap (a decompression bomb). `app/models/resnet.py` sets `Image.MAX_IMAGE_PIXELS = 25_000_000`. Pillow checks the size when the image is opened, before decoding: from 25 to 50 MP it only emits a `DecompressionBombWarning` and the image is still processed; above twice the limit (50 MP, about 150 MB of RGB) it raises `DecompressionBombError`, which `preprocess` turns into `ValueError` → **400**. So the real hard limit is 50 MP, not 25.
 - `json.loads` raises `RecursionError` (not `ValueError`) on deeply nested arrays like 30,000 `[` characters, which fit inside 64 KiB. That used to be a 500; it is now caught and returned as **400**.
-- Uvicorn runs with `--limit-concurrency 512`: once 512 connections are open (idle keep-alive connections count too) or 512 requests are running, it answers 503 before our code runs. It is far above the 100 users the closed-loop benchmarks use, so there it is only a safety net against abuse. But each Locust user keeps its own connection open, so an open-loop run with more than about 500 users (the 1,000-user overload run below) would hit it and get 503s; that run needs a higher `--limit-concurrency`.
+- Uvicorn runs with `--limit-concurrency 512`: once 512 connections are open (idle keep-alive connections count too) or 512 requests are running, it answers 503 before our code runs. It is far above the 100 users the closed-loop benchmarks use, so there it is only a safety net against abuse. But each Locust user keeps its own connection open, so an open-loop run with more than about 500 users (the 1,400-user DistilBERT overload run below) would hit it and get 503s; that run used `--limit-concurrency 4096` (see "Benchmark traps" below).
 
-**In simple words:** The doorman checks bags before anyone gets in. Bags over a size are refused. He doesn't just trust the label on the bag; he weighs what's actually inside. A tiny zipped photo that would explode into something gigantic is refused (a big-but-reasonable one only gets a warning; past 50 megapixels it's refused). A message that is just brackets inside brackets inside brackets is refused instead of crashing the server. And if 512 people are already inside, even ones just sitting at a table doing nothing, the door stays shut, which is why my 1,000-customer flood test needs a bigger door number.
+**In simple words:** The doorman checks bags before anyone gets in. Bags over a size are refused. He doesn't just trust the label on the bag; he weighs what's actually inside. A tiny zipped photo that would explode into something gigantic is refused (a big-but-reasonable one only gets a warning; past 50 megapixels it's refused). A message that is just brackets inside brackets inside brackets is refused instead of crashing the server. And if 512 people are already inside, even ones just sitting at a table doing nothing, the door stays shut, which is why my 1,400-customer flood test needs a bigger door number.
 
 ### Per-request queue timeout with timers, not `asyncio.wait_for`
 
@@ -347,11 +347,50 @@ Two honest caveats. First, with the 2 s queue timeout every queued request ends 
 
 **In simple words:** For each new rule there is a small test that sets up the exact bad situation (full line, slow line, giant upload, closing time, notebook missing) and checks the server answers the right way. A fake Redis in memory means no real Redis is needed to test.
 
-### Results
+### Shed load before doing work
 
-The 2× overload run (open loop, Experiment 4) and the cache measurement against a real Redis have not been run yet. No numbers until they are measured.
+The first overload run showed that rejecting still cost work: `infer_batched` decoded the image or tokenized the text first and only then tried `submit`, so at 280 req/s most of the CPU spent on a 429 was preprocessing that was thrown away. Commit `7a253af` added `Batcher.full()`, and `infer_batched` now checks it before preprocessing: if this model's queue is full, it answers 429 at once. `full()` is only a cheap early check, not the real one. Preprocessing runs in a thread (`asyncio.to_thread`) and the event loop serves other requests meanwhile, so the queue can fill between the check and `submit`. That race is why `submit`'s `put_nowait` stays the authoritative check, and a `QueueFull` there still becomes 429.
 
-**In simple words:** The rules are built and tested, but I haven't done the big "flood the restaurant" test or timed the notebook with a real Redis yet. I won't quote numbers I haven't measured.
+**In simple words:** Before, the doorman took each customer's coat, read their whole order, and only then said "sorry, the line is full". Now he looks at the line first and turns people away before doing anything for them. But while he is taking one customer's coat, the line can fill up, so the final check at the line itself still stays: a quick glance first, the real check last.
+
+### Sizing the queue from throughput and timeout
+
+A queue bound is really a time bound. A request admitted at the back waits for the batch that is running, the batch being collected (up to `max_batch_size` each, taken out of the queue already) and every request queued ahead of it. For overload to be answered with 429 rather than 504, all of that must finish within the queue timeout: `queue size + 2 x batch size <= throughput (req/s) x timeout (s)`. The "2 x batch" is the running batch plus the one being collected. For ResNet-50 on my laptop, about 20 req/s under overload, a 2 s timeout and batch 8: 20 x 2 - 16 = 24. The shared default of 64 is about 3 s of ResNet work, so requests at the back timed out (about 23% 504s). `FERRY_MAX_QUEUE_SIZE_<MODEL>` sets a per-model bound (for example `FERRY_MAX_QUEUE_SIZE_RESNET50=24`), and `/health` reports the bound each model uses under `max_queue_sizes`, so the benchmark runner records what was actually used (`38fd604`). DistilBERT (about 140 req/s) has room at 64. The default stays 64 because throughput depends on the machine.
+
+**In simple words:** The line should only be as long as the bus can clear before the two-second timer rings. If the bus carries about 20 people a second and nobody may wait more than 2 seconds, that is 40 people, minus the 8 on the bus and the 8 at the door, so the line should hold 24. With a line of 64, the people at the back always ran out of time. A slow bus needs a short line; a fast bus can have a long one.
+
+### Benchmark traps found: `--limit-concurrency` and keep-alive
+
+Two server settings had to change before the overload test measured the queue rather than Uvicorn:
+- `--limit-concurrency` counts open connections, not only running requests, and each Locust user keeps one connection open. A 25 s DistilBERT probe at 1,400 users with the old 512 got 4,402 Uvicorn 503s out of 7,000 requests. The overload runs used `--limit-concurrency 4096`.
+- Uvicorn's default keep-alive timeout is 5 s, the same as each open-loop user's send period. The server closed idle connections just as clients reused them: a 30 s probe got 117 connection resets/aborts out of 8,383 requests, in bursts. With `--timeout-keep-alive 30` there were none, and the README server command now uses it (`9772cb0`). Real clients would see this less, but any client reusing a connection idle for about 5 s can hit it.
+
+The lesson: before trusting an overload number, check which layer produced each error. A run full of 503s or resets measures the web server's settings, not my batcher.
+
+**In simple words:** My first flood tests were partly measuring the building, not the kitchen. The door counted people sitting quietly at tables, so it shut on customers who were never even ordering. And the waiter cleared a table after exactly 5 seconds of nobody ordering, which was exactly when each customer was about to order again, so some orders were dropped mid-sentence. I raised the door number and made the waiter wait 30 seconds, and then the test measured the kitchen.
+
+### Results: overload at 2x (Experiment 4)
+
+Setup: batched server (batch 8, wait 5 ms, 10 torch threads), open loop at about 2x the batched max throughput: about 280 req/s for DistilBERT (1,400 users) and about 45 req/s for ResNet-50 (225 users). Limits on means the real defaults (queue 64, timeout 2 s); limits off means queue 100,000 and timeout 600 s. A fresh server per run, 30 s warm-up, 60 s measured, `scripts/run_overload.py`. Full tables in `results/README.md`.
+
+| run | 200/s | 429 | 504 | p50 / p99 of 200s (s) |
+|---|---|---|---|---|
+| ResNet, queue 64, first run (2 runs) | 20.8, 19.4 | 794, 838 | 597, 638 (about 23%) | 1.9 / 2.5-2.6 |
+| ResNet, queue 24, re-run (2 runs) | 22.0, 19.9 | 1,359, 1,485 | 0, 0 | 1.4-1.7 / 2.1-2.3 |
+| DistilBERT, queue 64, first run (2 runs) | 67.6, 83.5 | 12,687, 11,792 | 0, 0 | 0.54-0.79 / 1.0-1.9 |
+| DistilBERT, queue 64, re-run with shed-before-preprocess (2 runs) | 83.4, 86.3 | 11,794, 11,620 | 0, 0 | 0.47-0.50 / 0.89-0.95 |
+| limits off: DistilBERT / ResNet | 97.6 / 16.3 | 0 | 0 | 12.0 / 17.0 and 12.0 / 15.0 |
+
+What it shows:
+- The server never crashed: no 5xx, no connection errors, `/health` ok after every run.
+- First run: DistilBERT met the Phase 3 goal (every answer 200 or 429). ResNet did not: about 23% got 504, because a full queue of 64 takes about 3 s to drain at about 20 req/s, longer than the 2 s timeout. That led to the sizing rule above.
+- Re-run with `FERRY_MAX_QUEUE_SIZE_RESNET50=24`: 0 of 5,352 ResNet requests got 504, the 200 rate did not drop, and p50 fell. But p99 sits right at the 2 s timeout, so 24 has little margin; it held in these two runs only.
+- DistilBERT after shed-before-preprocess: 83.4 and 86.3 req/s vs 67.6 and 83.5 before. The new runs agree more closely, but the old repeat already reached 83.5, so with two runs each this is **not a clear improvement**. It is still far below the closed-loop max of about 140 req/s.
+- Limits off: nothing was rejected, but every request waited 12-17 s. Once replies take longer than the 5 s send period, each user sends again as soon as it gets an answer, so the test turns into a closed loop and 2x load was never reached (98 and 16.5 req/s arrived). These rows show what an unbounded queue costs in latency, not behavior at 2x.
+
+Still pending: the cache measurement against a real Redis server. No numbers until it is measured.
+
+**In simple words:** I flooded the restaurant with twice as many customers as it can serve. It never fell over. The text kitchen turned the extra people away politely. The photo kitchen let too many people into a long line, and about a quarter of them waited too long and were sent home with nothing; after I shortened that line to 24, nobody was sent home after waiting, they were turned away at the door instead. Checking the line before taking anyone's coat didn't clearly speed up the text kitchen; two runs each are not enough to claim it. And with no line limit at all, everybody got served, but 12 to 17 seconds late, which is the whole reason the limits exist. I haven't timed the notebook with a real Redis yet.
 
 ---
 
@@ -372,3 +411,8 @@ The 2× overload run (open loop, Experiment 4) and the cache measurement against
 - **"Why is the cache off in your benchmarks?"** The load test repeats a small input set, so everything would be a hit and I'd be measuring Redis.
 - **"How does shutdown work?"** Uvicorn stops accepting and drains open requests for up to 30 s (the 2 s queue timeout means the queue empties well before that); then the batcher finishes the running batch and returns 503 to anything still queued.
 - **"Why open-loop load for overload tests?"** A closed loop slows down with the server and can never overload it; fixed arrival rate can.
+- **"What happened at 2x overload?"** The server never crashed and gave no 5xx. DistilBERT answered every request with 200 or 429. ResNet-50 first gave about 23% 504s because its queue of 64 was about 3 s of work against a 2 s timeout; with a queue of 24 it gave 0 504s in two runs. Without limits, everyone waited 12-17 s.
+- **"How did you size the queue?"** `queue + 2 x batch <= throughput x timeout`: a request at the back waits for the running batch, the batch being collected and the queue. ResNet: 20 req/s x 2 s - 16 = 24, set per model with `FERRY_MAX_QUEUE_SIZE_RESNET50`.
+- **"Why check for a full queue before preprocessing, and why check again?"** So a 429 doesn't pay for decoding or tokenizing. Preprocessing runs in a thread and the queue can fill meanwhile, so `put_nowait` in `submit` stays the real check.
+- **"Did shedding before preprocessing help?"** Not clearly: DistilBERT 200/s went from 67.6 and 83.5 to 83.4 and 86.3. Two runs each, overlapping ranges, so I don't claim it.
+- **"Any benchmark surprises?"** `--limit-concurrency` counts idle keep-alive connections (4,402 of 7,000 requests got Uvicorn 503s at 512), and a 5 s keep-alive equal to the users' 5 s send period caused connection resets; fixed with 4096 and `--timeout-keep-alive 30`.
