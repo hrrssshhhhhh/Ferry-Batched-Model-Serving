@@ -1,5 +1,7 @@
+import os
 import random
 from pathlib import Path
+from uuid import uuid4
 
 from locust import HttpUser, constant, constant_throughput, task
 
@@ -54,3 +56,46 @@ class DistilbertOpenUser(OpenUser):
     @task
     def predict(self):
         self.post("/predict/distilbert", json={"text": random.choice(SENTENCES)})
+
+
+REPEAT_RATE = 0.25
+
+
+class CacheUser(HttpUser):
+    """Cache run (server started with FERRY_CACHE=1, or without for the off baseline): a request repeats an
+    input sent earlier with probability REPEAT_RATE, else sends a new unique one. History is shared by all users
+    of a class in this Locust process. Cache hits (`"cached": true`) are counted under "<path> [hit]", so the
+    plain "<path>" row holds misses only."""
+
+    abstract = True
+    wait_time = constant(0)
+    sent: list
+
+    def pick(self, fresh):
+        if self.sent and random.random() < REPEAT_RATE:
+            return random.choice(self.sent)
+        self.sent.append(x := fresh())
+        return x
+
+    def post(self, path, **kwargs):
+        with self.client.post(path, catch_response=True, **kwargs) as r:
+            if r.status_code == 200 and r.json()["cached"]:
+                r.request_meta["name"] = f"{path} [hit]"
+
+
+class ResnetCacheUser(CacheUser):
+    sent = []
+
+    @task
+    def predict(self):
+        # bytes after the JPEG end marker: same picture, new cache key
+        img = self.pick(lambda: random.choice(IMAGES) + os.urandom(8))
+        self.post("/predict/resnet50", files={"file": ("x.jpg", img, "image/jpeg")})
+
+
+class DistilbertCacheUser(CacheUser):
+    sent = []
+
+    @task
+    def predict(self):
+        self.post("/predict/distilbert", json={"text": self.pick(lambda: f"{random.choice(SENTENCES)} {uuid4().hex[:8]}")})
