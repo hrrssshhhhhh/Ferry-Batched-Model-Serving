@@ -237,6 +237,118 @@ The plan's target ("clearly higher than baseline at 50+ users") was met modestly
 
 ---
 
+## Part 5 · Phase 3: reliability (backpressure, limits, timeouts, cache, shutdown)
+
+Phase 3 is about what happens when things go wrong: more traffic than the server can handle, hostile or huge inputs, Redis going down, and the server being stopped mid-request. Settings are in `app/main.py` (environment variables) and the README's "Reliability settings" section.
+
+**In simple words:** Phases 1 and 2 made the restaurant fast. Phase 3 makes sure it doesn't fall apart when it gets crowded, when someone orders something ridiculous, or when it's closing time.
+
+### Why an unbounded queue is dangerous
+
+In Phase 2 the batcher's `asyncio.Queue` had no size limit. If requests arrive faster than the model can serve them (an open-loop overload), the queue grows forever. By Little's Law (L = λ × W), if L keeps growing while throughput λ is fixed at the server's capacity, the wait W keeps growing too: latency has no upper bound. Memory grows with every queued tensor, and eventually every request is late, because each new request waits behind all the old ones. The server is still "working" but useful throughput (answers that arrive in time) drops towards zero. Phase 2 already showed the symptom in a closed loop: ResNet p50 was 5.5 s at 100 users (noted in `scripts/run_baseline.py`).
+
+**In simple words:** If the bus stop line can grow forever, then in a rush hour the line just gets longer and longer. Everyone eventually gets a bus, but they all arrive hours late, so nobody is happy. A line that never stops growing also needs more and more space.
+
+### Bounded queue and load shedding: 429 + Retry-After
+
+The queue is now created as `asyncio.Queue(max_queue_size)` (default 64 per model, `FERRY_MAX_QUEUE_SIZE`). `submit` uses `put_nowait`; if the queue is full it raises `QueueFull` immediately, and the API answers **429 Too Many Requests** with `Retry-After: 1`. This is load shedding: rejecting extra work fast and cheaply, so the requests already accepted still finish in reasonable time. A fast "no" also lets a client or load balancer retry elsewhere, instead of hanging.
+
+**In simple words:** When the line at the bus stop is full, new people are told straight away "come back in a second" instead of joining a line that will make everyone late. Turning a few people away quickly keeps the bus on time for the people already waiting.
+
+### Where the bound really is
+
+`max_queue_size` limits only the `asyncio.Queue`. The batcher loop also pulls up to `max_batch_size` (8) items out of the queue into the batch it is collecting, and one more batch can be executing in the worker thread. So per model, up to 64 requests wait in the queue, plus up to 8 in the batch being collected, plus the batch currently running. Queue size alone is not a time limit: at the Phase 2 ResNet rate (about 22.5 req/s), 64 queued requests are roughly 2.8 s of work, more than the 2 s queue timeout. For ResNet the timeout is what actually caps the wait.
+
+**In simple words:** The "64 people" sign is only on the waiting line. Eight more people may already be standing at the bus door, and one bus may be driving. And for the slow photo model, 64 people is already more than two seconds of work, so the two-second rule (below) kicks in before the line is even full.
+
+### 429 vs 503 vs 504
+
+- **429** (Too Many Requests): this model's queue is full right now. Retry later (`Retry-After: 1`). A client problem in the sense of "you (all) are sending too much".
+- **503** (Service Unavailable): the server cannot take work at all: it is shutting down (`BatcherStopped`), or Uvicorn's `--limit-concurrency` is reached.
+- **504** (Gateway Timeout): the request was accepted but waited longer than `FERRY_QUEUE_TIMEOUT_MS` (default 2000) without being dispatched, so it was dropped and never ran.
+
+All three are mapped in `infer_batched` in `app/main.py`, and the full table is in the README.
+
+**In simple words:** 429 means "the line is full, try again in a second". 503 means "we're closed" (or the building is packed to the doors). 504 means "you were in line, but you waited too long, so we gave up on your order".
+
+### Limits at the edge (413 and 400)
+
+Every input is capped before it can cost real work:
+- Uploads (the whole multipart body) are capped at 5 MiB (`MAX_UPLOAD_BYTES`), JSON bodies for text models at 64 KiB (`MAX_TEXT_BODY_BYTES`), and the text itself at 2,000 characters (`MAX_TEXT_CHARS`). Over the limit is **413 Payload Too Large**.
+- `read_body` checks the `Content-Length` header first, but also counts the bytes as they stream in, because Content-Length can lie or be missing (chunked uploads). The multipart form is then parsed from those already-capped bytes, not from the raw stream, and the form is closed afterwards because uploads over 1 MB spool to temp files.
+- A small compressed image can decode into a huge bitmap (a decompression bomb). `app/models/resnet.py` sets `Image.MAX_IMAGE_PIXELS = 25_000_000`; Pillow raises `DecompressionBombError` above twice that (50 MP, about 150 MB of RGB), which `preprocess` turns into `ValueError` → **400**.
+- `json.loads` raises `RecursionError` (not `ValueError`) on deeply nested arrays like 30,000 `[` characters, which fit inside 64 KiB. That used to be a 500; it is now caught and returned as **400**.
+- Uvicorn runs with `--limit-concurrency 512`: past 512 open connections it answers 503 before our code runs. It is far above the 100 users benchmarks use, so it is only a safety net against abuse.
+
+**In simple words:** The doorman checks bags before anyone gets in. Bags over a size are refused. He doesn't just trust the label on the bag; he weighs what's actually inside. A tiny zipped photo that would explode into something gigantic is refused. A message that is just brackets inside brackets inside brackets is refused instead of crashing the server. And if 512 people are already inside, the door stays shut.
+
+### Per-request queue timeout with timers, not `asyncio.wait_for`
+
+In `Batcher.submit`, each request gets a timer: `loop.call_later(queue_timeout, _expire, fut)`. If it fires, `_expire` sets `QueueTimeout` on the future (→ 504). When the batcher dispatches a batch, it cancels each entry's timer (`e[3].cancel()`), so a dispatched request can no longer time out. The obvious alternative, `asyncio.wait_for(fut, timeout)`, would be wrong: it cancels the future whenever the time runs out, including after the batch has already started, so the model would do the work and the result would be thrown away. Rule: **once dispatched, always finishes**. Timed-out entries still in the queue are skipped when a batch is formed (`fut.done()` is already true), so the model never computes them.
+
+**In simple words:** Each person in line gets a two-second egg timer. If it rings while they're still in line, they're sent home. The moment they step onto the bus, their timer is switched off, so nobody gets thrown off a moving bus. The lazy version would have kicked people off mid-ride, after the fuel was already spent.
+
+### The bug a review found: dead entries holding batch slots
+
+While the collected batch waited for the running batch to finish, some of its entries could time out. They still counted toward `max_batch_size`, so the top-up step thought the batch was fuller than it was and left live requests in the queue; those could then time out (504) behind dead ones. The fix (commit `b0ede2f`) drops finished entries right after the wait and before topping up, and the top-up also skips dead entries. It mattered exactly under overload, which is the only time requests time out, and when every batch slot counts. Covered by `test_requests_that_expire_while_waiting_do_not_take_batch_slots`.
+
+**In simple words:** Some people at the bus door had already gone home, but their seats were still counted as taken. So the driver left real passengers waiting in line, and some of them ran out of time too. Now the driver first checks who is actually still there, then fills the empty seats.
+
+### Redis result cache (`app/cache.py`)
+
+An optional cache (`FERRY_CACHE=1`, both modes) stores each prediction in Redis.
+- **Key:** `"ferry:" + sha256(...)` over three parts: model name, `model.version`, and the raw input bytes (text is `json.dumps`-ed, so the string `"4"` and the number `4` differ). Each part is length-prefixed, so two fields cannot run together and collide (for example "ab"+"c" vs "a"+"bc").
+- **Why the version is in the key:** new weights can give a different answer for the same input. `ResNet50.version` is the weights name (for example `IMAGENET1K_V2`), `DistilBert.version` is its model ID. Changing the model changes every key, so stale answers are never served.
+- **Checked before preprocessing**, on the raw input, so a hit skips decoding, the queue and the model. A hit returns `"cached": true` and `batch_size: 0` (no model call ran).
+- **TTL** `FERRY_CACHE_TTL_S` (default 3600 s), so entries expire on their own.
+- **Errors are never cached:** `cache.set` only runs after a successful inference.
+- **Fail-open:** any Redis error is logged and treated as a miss; a stored value that isn't valid JSON is also a miss (commit `a341031`), not a 500. The client uses 0.5 s socket and connect timeouts and no retries, so a Redis outage costs a request at most about half a second per cache call instead of hanging it.
+- **OFF in experiments:** the load tests reuse 50 images and 200 sentences, so with the cache on almost every request would be a hit and the numbers would measure Redis, not the model.
+
+**In simple words:** The kitchen keeps a notebook: "this exact photo, this exact model version, answer was cat". If the same order comes in, the answer is read from the notebook and nobody cooks. The model version is written next to each answer so that when the recipe changes, old answers aren't reused. If the notebook is lost (Redis down), the kitchen simply cooks as normal. I keep the notebook switched off during speed tests, because my fake customers repeat the same few orders and the notebook would make the kitchen look impossibly fast.
+
+### The naive endpoint is now `async`, but behaves the same
+
+Phase 1's naive route was a plain `def` handler, which FastAPI runs in Starlette's thread pool. Phase 3 has one `async def predict` for both modes, because the cache client is async. The naive path now calls `run_in_threadpool(infer_naive_sync, ...)`, which is the same thread pool a plain `def` endpoint used. So requests still run in parallel, each with its own `predict([item])`, and the Phase 1 baseline is unchanged.
+
+**In simple words:** The receptionist now has to check the notebook first, which needs the "async" style. But the cooking is still handed to the same 40 kitchen helpers as before, so the baseline kitchen works exactly like it did.
+
+### Graceful shutdown
+
+On Ctrl+C or SIGTERM, Uvicorn stops accepting new connections and waits up to `--timeout-graceful-shutdown` seconds (30 in the README) for open requests to finish. The batcher is still running during this time, so queued requests are served normally. Then the lifespan shutdown runs `Batcher.stop()` for each model: a batch already executing finishes and returns 200; anything still queued or collected gets `BatcherStopped` → 503. The Redis client is closed last.
+
+**In simple words:** At closing time the door is locked, but everyone already inside still gets served for up to 30 seconds. After that, food already in the oven is still finished and served, and anyone still in line is told "sorry, we're closed".
+
+### Open-loop Locust users for overload (`loadtest/locustfile.py`)
+
+`ResnetOpenUser` and `DistilbertOpenUser` use `wait_time = constant_throughput(0.2)`: each user sends one request every 5 s regardless of how long the reply takes, so the arrival rate is users / 5 (1,000 users ≈ 200 req/s). This is open loop as long as responses take under 5 s, which the 2 s queue timeout guarantees. A closed loop cannot overload a server: each user waits for its reply, so a slower server automatically gets fewer requests. 429 is the expected overload answer, so it is marked as success and reported under its own name `"<path> [429]"`. Everything else non-2xx (5xx, other 4xx) and connection errors count as Locust failures.
+
+**In simple words:** The new fake customers arrive on a schedule, like a train timetable, whether or not the kitchen is keeping up. That is the only way to actually flood the kitchen. Being told "line is full, come back" is counted as the system working correctly, not as a failure.
+
+### Why `run_baseline.py` overrides the new limits
+
+`scripts/run_baseline.py` sets `FERRY_MAX_QUEUE_SIZE=100000` and `FERRY_QUEUE_TIMEOUT_MS=600000` for its servers. Phase 1 and 2 numbers were measured with an unbounded queue; with the Phase 3 defaults, a rerun at 100 users would turn some requests into 429s and 504s and the old and new numbers could no longer be compared. It also passes `--limit-concurrency 512`, far above its users, as a safety net only.
+
+**In simple words:** When I rerun the old speed tests, I switch the new "line is full" and "waited too long" rules off, so I'm still comparing like with like.
+
+### How Phase 3 is tested
+
+- **Batcher** (`tests/test_batcher.py`): full queue rejects immediately; a queued request times out while a dispatched one finishes; expired entries don't take batch slots.
+- **API** (`tests/test_api.py`): 429 with `Retry-After`, 504, 413 for uploads and text, the body limit enforced without Content-Length, deeply nested JSON is 400.
+- **Shutdown**: `test_shutdown_finishes_inflight_and_fails_queued` drives the app with `httpx.AsyncClient(transport=httpx.ASGITransport(app))` and enters `app.router.lifespan_context(app)` by hand, because `TestClient` tears down its event loop on exit and would kill the open requests. It checks the in-flight request gets 200 and the queued one 503.
+- **Cache** (`tests/test_cache.py`): `fakeredis` replaces Redis in memory (monkeypatching `app.cache.from_url`), covering hits in both modes, errors not cached, Redis outage never failing a request, key contents, and a corrupt stored value being a miss.
+- **Models** (`tests/test_models.py`): the explicit pixel limit and that a decompression bomb is refused.
+
+**In simple words:** For each new rule there is a small test that sets up the exact bad situation (full line, slow line, giant upload, closing time, notebook missing) and checks the server answers the right way. A fake Redis in memory means no real Redis is needed to test.
+
+### Results
+
+The 2× overload run (open loop, Experiment 4) and the cache measurement against a real Redis have not been run yet. No numbers until they are measured.
+
+**In simple words:** The rules are built and tested, but I haven't done the big "flood the restaurant" test or timed the notebook with a real Redis yet. I won't quote numbers I haven't measured.
+
+---
+
 ## Quick interview answers (so far)
 
 - **"Why not just use Triton or Ray Serve?"** They already do dynamic batching; I built my own to understand the mechanics, then modelled the design on theirs (size-or-timeout, max queue delay).
@@ -246,3 +358,11 @@ The plan's target ("clearly higher than baseline at 50+ users") was met modestly
 - **"Why p99 and not average?"** Averages hide the slow tail that real users feel.
 - **"Did batching help?"** Depends on the model and hardware: +25% for DistilBERT, −20% for ResNet-50 on CPU, with repeated runs and a tuned baseline.
 - **"What went wrong along the way?"** Benchmarks invalidated by battery power and busy cores; fixed with core pinning, a preflight check, repeats and medians.
+- **"What happens when traffic exceeds capacity?"** A bounded queue (64 per model) sheds the excess with 429 + `Retry-After`, and a 2 s queue timeout returns 504, so accepted requests stay fast instead of everyone getting slower forever.
+- **"Why not `asyncio.wait_for` for the timeout?"** It would cancel requests whose batch is already running and throw away computed results. Per-request timers are cancelled at dispatch: once dispatched, always finishes.
+- **"How do you protect the server from bad input?"** Size caps checked on Content-Length and on bytes actually received (413), a Pillow pixel limit against decompression bombs, nested-JSON `RecursionError` as 400, and `--limit-concurrency 512`.
+- **"What's in your cache key and why?"** sha256 of length-prefixed model name, model version and raw input. The version makes a model update invalidate old answers; checking before preprocessing makes a hit skip all work.
+- **"What if Redis goes down?"** Fail-open: 0.5 s timeouts, no retries, every error is a miss. The cache can never fail a request.
+- **"Why is the cache off in your benchmarks?"** The load test repeats a small input set, so everything would be a hit and I'd be measuring Redis.
+- **"How does shutdown work?"** Uvicorn stops accepting and drains open requests; then the batcher finishes the running batch and returns 503 to anything still queued.
+- **"Why open-loop load for overload tests?"** A closed loop slows down with the server and can never overload it; fixed arrival rate can.
