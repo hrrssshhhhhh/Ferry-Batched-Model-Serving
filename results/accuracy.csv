@@ -1,0 +1,7 @@
+model,backend,n,top1_acc,agree_with_torch,max_abs_logit_diff
+resnet50,torch,3925,0.8718,1.0,0.0
+resnet50,onnx-fp32,3925,0.8718,1.0,0.0
+resnet50,onnx-int8,3925,0.8744,0.9694,3.9488
+distilbert,torch,872,0.9106,1.0,0.0
+distilbert,onnx-fp32,872,0.9106,1.0,0.0
+distilbert,onnx-int8,872,0.9002,0.9828,3.2596
