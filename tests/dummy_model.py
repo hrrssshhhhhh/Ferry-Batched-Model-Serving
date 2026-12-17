@@ -7,6 +7,7 @@ class DummyModel(Model):
     """Doubles each number; no weights. Records batch sizes seen by predict."""
 
     name = "dummy"
+    version = "1"
     input_kind = "text"
 
     def __init__(self, delay=0.0):

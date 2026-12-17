@@ -1,6 +1,8 @@
+import asyncio
 import threading
 import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -141,3 +143,86 @@ def test_unknown_mode_fails_at_startup(monkeypatch):
     monkeypatch.setenv("FERRY_MODE", "turbo")
     with pytest.raises(ValueError, match="FERRY_MODE"):
         create_app({"dummy": DummyModel()})
+
+
+def test_health_reports_cache_off():
+    with client() as c:
+        assert c.get("/health").json()["cache"] is False
+
+
+def _concurrent(c, n, **kwargs):
+    out = [None] * n
+
+    def hit(i):
+        out[i] = c.post("/predict/dummy", json={"text": i}, **kwargs)
+
+    ts = [threading.Thread(target=hit, args=(i,)) for i in range(n)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    return out
+
+
+def test_full_queue_is_429_with_retry_after(monkeypatch):
+    monkeypatch.setenv("FERRY_MAX_BATCH_SIZE", "1")
+    monkeypatch.setenv("FERRY_MAX_QUEUE_SIZE", "1")
+    monkeypatch.setenv("FERRY_QUEUE_TIMEOUT_MS", "10000")
+    c, _ = batched(monkeypatch, delay=0.2, wait_ms="0")
+    with c:
+        rs = _concurrent(c, 8)
+    codes = [r.status_code for r in rs]
+    assert set(codes) == {200, 429} and codes.count(200) >= 2
+    assert all(r.headers["retry-after"] == "1" for r in rs if r.status_code == 429)
+
+
+def test_request_stuck_in_queue_is_504(monkeypatch):
+    monkeypatch.setenv("FERRY_MAX_BATCH_SIZE", "1")
+    monkeypatch.setenv("FERRY_QUEUE_TIMEOUT_MS", "100")
+    c, models = batched(monkeypatch, delay=0.3, wait_ms="0")
+    with c:
+        rs = _concurrent(c, 4)
+    codes = [r.status_code for r in rs]
+    assert 200 in codes and 504 in codes and set(codes) <= {200, 504}
+    assert len(models["dummy"].batches) == codes.count(200)  # timed-out requests never ran
+
+
+def test_upload_over_5mb_is_413():
+    with client() as c:
+        assert c.post("/predict/dummyfile", files={"file": ("a", b"x" * (5 * 1024 * 1024))}).status_code == 413
+        assert c.post("/predict/dummyfile", files={"file": ("a", b"x" * (4 * 1024 * 1024))}).status_code == 200
+
+
+def test_text_limit_is_2000_chars():
+    with client() as c:
+        assert c.post("/predict/dummy", json={"text": "a" * 2001}).status_code == 413
+        r = c.post("/predict/dummy", json={"text": "a" * 2000})
+    assert r.status_code == 400  # passed the limit; the dummy model then rejects non-numbers
+
+
+def test_body_limit_enforced_without_content_length():
+    body = b'{"text": "' + b"a" * 100_000 + b'"}'
+    with client() as c:  # a generator body is sent chunked, with no Content-Length header
+        r = c.post("/predict/dummy", content=iter([body[i:i + 4096] for i in range(0, len(body), 4096)]),
+                   headers={"content-type": "application/json"})
+    assert r.status_code == 413
+
+
+def test_shutdown_finishes_inflight_and_fails_queued(monkeypatch):
+    # Drives the lifespan by hand: TestClient tears down its event loop on exit, killing open requests.
+    monkeypatch.setenv("FERRY_MAX_BATCH_SIZE", "1")
+    monkeypatch.setenv("FERRY_MODE", "batched")
+    monkeypatch.setenv("FERRY_MAX_WAIT_MS", "0")
+    app = create_app({"dummy": DummyModel(delay=0.5)})
+
+    async def main():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t") as ac:
+            async with app.router.lifespan_context(app):
+                inflight = asyncio.create_task(ac.post("/predict/dummy", json={"text": 1}))
+                await asyncio.sleep(0.15)  # its batch is executing
+                queued = asyncio.create_task(ac.post("/predict/dummy", json={"text": 2}))
+                await asyncio.sleep(0.1)
+            # lifespan shutdown has run with both requests still open
+            return await inflight, await queued
+
+    inflight, queued = asyncio.run(main())
+    assert inflight.status_code == 200 and inflight.json()["result"] == {"value": 2}
+    assert queued.status_code == 503

@@ -53,3 +53,7 @@ def test_threads_env(monkeypatch):
         assert configure_torch_threads() == 2
     finally:
         torch.set_num_threads(orig)
+
+
+def test_resnet_sets_an_explicit_pixel_limit():
+    assert Image.MAX_IMAGE_PIXELS == 25_000_000  # set on import of app.models.resnet

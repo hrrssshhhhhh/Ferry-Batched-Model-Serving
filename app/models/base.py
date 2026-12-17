@@ -14,6 +14,7 @@ def configure_torch_threads() -> int:
 
 class Model(ABC):
     name: str
+    version: str  # part of the cache key: change it whenever outputs for the same input can change
     input_kind: str  # "file" (multipart upload) or "text" (JSON {"text": ...})
 
     @abstractmethod
