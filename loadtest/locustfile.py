@@ -29,16 +29,18 @@ class OpenUser(HttpUser):
     """Open loop for overload runs: each user sends one request every 5 s no matter how slow the
     server gets, so total arrival rate = users / 5 (for 200 req/s use -u 1000). It stays open loop as
     long as responses take under 5 s, which the server's 2 s queue timeout keeps true.
-    429 is the expected overload answer: counted under its own name "<path> [429]" and not a
-    failure, so failures are every other non-2xx (5xx, any 4xx) and connection errors."""
+    Every non-200 answer is counted under its own name "<path> [<status>]" ([0] = connection error),
+    so the plain "<path>" row holds only 200s and its percentiles are clean. 429 is the expected
+    overload answer and not a failure; failures are every other non-200 and connection errors."""
 
     abstract = True
     wait_time = constant_throughput(0.2)
 
     def post(self, path, **kwargs):
         with self.client.post(path, catch_response=True, **kwargs) as r:
+            if r.status_code != 200:
+                r.request_meta["name"] = f"{path} [{r.status_code}]"
             if r.status_code == 429:
-                r.request_meta["name"] = f"{path} [429]"
                 r.success()
 
 
