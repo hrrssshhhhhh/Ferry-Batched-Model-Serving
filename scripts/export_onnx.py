@@ -9,6 +9,7 @@
 Needs data/imagenette/calib from scripts/fetch_eval_data.py for the ResNet INT8 step.
 Usage: uv run python -m scripts.export_onnx
 """
+import contextlib
 import tempfile
 from pathlib import Path
 
@@ -74,7 +75,8 @@ def main():
            ["input_ids", "attention_mask"], shapes)
 
     # INT8: shape inference + graph cleanup first, as ORT recommends before quantizing.
-    with tempfile.TemporaryDirectory() as tmp:
+    # chdir: a save inside ORT/ONNX quantization drops a 260 MB "<uuid1>.data" file into the current directory.
+    with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         for name in ("distilbert", "resnet50"):
             pre, out = Path(tmp) / f"{name}.onnx", onnx_path(name, "int8")
             # ORT's symbolic shape pass fails on the exported DistilBERT graph ("Incomplete symbolic shape
