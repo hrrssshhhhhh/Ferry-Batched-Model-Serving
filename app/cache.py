@@ -16,7 +16,7 @@ class Cache:
     fail a request."""
 
     def __init__(self, url: str, ttl_s: int):
-        # Short timeouts and no retries: during an outage each request loses at most ~0.5 s per call.
+        # Short timeouts and no retries: in an outage each call loses ~0.5 s, so a miss (get + set) ~1 s.
         self.redis = from_url(url, socket_timeout=0.5, socket_connect_timeout=0.5, retry=Retry(NoBackoff(), 0))
         self.ttl_s = ttl_s
 

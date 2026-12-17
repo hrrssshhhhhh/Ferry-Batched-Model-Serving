@@ -17,7 +17,7 @@ Start the server (loads both models at startup):
 uv run uvicorn app.main:app --port 8000 --limit-concurrency 512 --timeout-graceful-shutdown 30
 ```
 
-`--limit-concurrency 512` makes Uvicorn answer 503 once 512 connections are open, before our code runs (far above the 100 users the benchmarks use, so it only matters under abuse). On Ctrl+C / SIGTERM Uvicorn stops accepting, waits up to `--timeout-graceful-shutdown` seconds for open requests (queued ones included, since the batcher is still running), then shuts the batcher down: a batch already executing always finishes and returns 200; anything still queued at that point gets 503.
+`--limit-concurrency 512` makes Uvicorn answer 503 once 512 connections are open (idle keep-alive ones included) or 512 requests are running, before our code runs. That is far above the 100 users of the closed-loop benchmarks, but each Locust user holds its own connection, so open-loop runs with more than about 500 users need it raised (for example `--limit-concurrency 2048` for 1,000 users). On Ctrl+C / SIGTERM Uvicorn stops accepting, waits up to `--timeout-graceful-shutdown` seconds for open requests (queued ones included, since the batcher is still running), then shuts the batcher down: a batch already executing always finishes and returns 200; anything still queued at that point gets 503. With the 2 s queue timeout the queue is normally empty long before 30 s; if the 30 s do run out, Uvicorn cancels the still-open requests first, and those clients see a closed connection rather than a 503.
 
 ```bash
 curl -F "file=@cat.jpg" localhost:8000/predict/resnet50
@@ -34,12 +34,14 @@ Reliability settings (batched mode; each model has its own queue):
 - `FERRY_MAX_QUEUE_SIZE` (default 64): requests allowed to wait per model. When full the server answers 429 with `Retry-After: 1` at once instead of queueing forever.
 - `FERRY_QUEUE_TIMEOUT_MS` (default 2000): a request still waiting this long after it was queued gets 504 and never runs. Once its batch has started it always finishes.
 
+The real bound per model is therefore 64 queued, plus up to `FERRY_MAX_BATCH_SIZE` already taken out of the queue into the batch being collected, plus the batch currently running. Naive mode has none of these limits (only `--limit-concurrency`).
+
 Result cache (both modes, OFF by default; keep it off for benchmarks, since repeated load-test inputs would all be hits):
 
 - `FERRY_CACHE=1` turns it on; `FERRY_REDIS_URL` (default `redis://localhost:6379/0`); `FERRY_CACHE_TTL_S` (default 3600).
-- Key: sha256 of model name + model version + raw input, checked before preprocessing. Responses carry `"cached": true/false`; a hit reports `batch_size: 0`. If Redis is down the server logs a warning and serves uncached. `/health` shows `"cache"`.
+- Key: sha256 of model name + model version + raw input, checked before preprocessing. Responses carry `"cached": true/false`; a hit reports `batch_size: 0`. If Redis is down the server logs a warning and serves uncached; Redis calls time out after 0.5 s with no retries, and a miss makes two calls (get, then set), so an outage can add up to about 1 s per request. `/health` shows `"cache"`.
 
-Input limits: uploads (the whole multipart body) up to 5 MB, text up to 2,000 characters (JSON body up to 64 KB); both are checked against Content-Length and against the bytes actually received. Images over 50 megapixels are refused with 400.
+Input limits: uploads (the whole multipart body) up to 5 MiB, text up to 2,000 characters (JSON body up to 64 KiB); both are checked against Content-Length and against the bytes actually received. Pillow's `MAX_IMAGE_PIXELS` is set to 25 MP: images between 25 and 50 megapixels only log a `DecompressionBombWarning` and are processed; images over 50 megapixels are refused with 400.
 
 Status codes from `/predict/{model}`:
 
@@ -48,7 +50,7 @@ Status codes from `/predict/{model}`:
 | 200 | Prediction (or cache hit) |
 | 400 | Bad input: not JSON / multipart, missing field, undecodable or over-50-MP image, empty text |
 | 404 | Unknown model |
-| 413 | Upload over 5 MB or text over 2,000 characters |
+| 413 | Upload over 5 MiB, JSON body over 64 KiB, or text over 2,000 characters |
 | 429 | Queue full; retry after `Retry-After` seconds |
 | 503 | Server shutting down, or Uvicorn's `--limit-concurrency` reached |
 | 504 | Waited longer than `FERRY_QUEUE_TIMEOUT_MS` in the queue |
