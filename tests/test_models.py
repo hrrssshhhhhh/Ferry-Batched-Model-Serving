@@ -64,3 +64,19 @@ def test_resnet_refuses_decompression_bomb():
     Image.new("1", (8000, 8000)).save(buf, "PNG")  # 64 MP in ~8 KB, over the 50 MP hard limit
     with pytest.raises(ValueError):
         ResNet50().preprocess(buf.getvalue())
+
+
+def test_onnx_backend_missing_file_says_how_to_export(monkeypatch, tmp_path):
+    from app.models import onnx_backend
+
+    monkeypatch.setattr(onnx_backend, "MODELS_DIR", tmp_path)
+    with pytest.raises(FileNotFoundError, match="export_onnx"):
+        onnx_backend.ResNet50Onnx("int8").load()
+
+
+def test_onnx_versions_differ_from_torch():
+    from app.models.onnx_backend import DistilBertOnnx, ResNet50Onnx
+
+    # version is part of the cache key: an INT8 answer must never be served for a PyTorch request
+    assert len({ResNet50.version, ResNet50Onnx("fp32").version, ResNet50Onnx("int8").version}) == 3
+    assert len({DistilBert.version, DistilBertOnnx("fp32").version, DistilBertOnnx("int8").version}) == 3

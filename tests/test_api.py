@@ -145,6 +145,12 @@ def test_unknown_mode_fails_at_startup(monkeypatch):
         create_app({"dummy": DummyModel()})
 
 
+def test_unknown_backend_fails_at_startup(monkeypatch):
+    monkeypatch.setenv("FERRY_BACKEND", "tensorrt")
+    with pytest.raises(ValueError, match="FERRY_BACKEND"):
+        create_app({"dummy": DummyModel()})
+
+
 def test_health_reports_cache_off():
     with client() as c:
         assert c.get("/health").json()["cache"] is False

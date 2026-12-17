@@ -27,3 +27,6 @@ Thumbs.db
 
 # Generated load-test images (scripts/make_loadtest_data.py)
 loadtest/data/*.jpg
+
+# Phase 4 accuracy/calibration data (scripts/fetch_eval_data.py)
+/data/

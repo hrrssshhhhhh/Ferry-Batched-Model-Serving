@@ -67,6 +67,9 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
     mode = os.environ.get("FERRY_MODE", "batched")
     if mode not in ("naive", "batched"):
         raise ValueError(f"FERRY_MODE must be 'naive' or 'batched', got {mode!r}")
+    backend = os.environ.get("FERRY_BACKEND", "torch")
+    if backend not in ("torch", "onnx", "onnx-int8"):
+        raise ValueError(f"FERRY_BACKEND must be 'torch', 'onnx' or 'onnx-int8', got {backend!r}")
     serial = os.environ.get("FERRY_SERIAL") == "1"
     max_batch_size = int(os.environ.get("FERRY_MAX_BATCH_SIZE", "8"))
     max_wait_ms = float(os.environ.get("FERRY_MAX_WAIT_MS", "5"))
@@ -81,11 +84,16 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         nonlocal threads
-        if models is None:
+        if models is None and backend == "torch":
             from app.models.distilbert import DistilBert
             from app.models.resnet import ResNet50
 
             app.state.models = {m.name: m for m in (ResNet50(), DistilBert())}
+        elif models is None:
+            from app.models.onnx_backend import DistilBertOnnx, ResNet50Onnx
+
+            precision = "int8" if backend == "onnx-int8" else "fp32"
+            app.state.models = {m.name: m for m in (ResNet50Onnx(precision), DistilBertOnnx(precision))}
         else:
             app.state.models = models
         for m in app.state.models.values():
@@ -114,7 +122,7 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
 
     @app.get("/health")
     def health(request: Request):
-        body = {"status": "ok", "models": list(request.app.state.models), "torch_threads": threads,
+        body = {"status": "ok", "models": list(request.app.state.models), "backend": backend, "torch_threads": threads,
                 "serial": serial, "mode": mode, "cache": cache_on}
         if mode == "batched":
             body |= {"max_batch_size": max_batch_size, "max_wait_ms": max_wait_ms,
