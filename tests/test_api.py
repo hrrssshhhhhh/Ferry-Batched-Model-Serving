@@ -174,6 +174,33 @@ def test_full_queue_is_429_with_retry_after(monkeypatch):
     assert all(r.headers["retry-after"] == "1" for r in rs if r.status_code == 429)
 
 
+def test_full_queue_sheds_before_preprocessing(monkeypatch):
+    monkeypatch.setenv("FERRY_MAX_BATCH_SIZE", "1")
+    monkeypatch.setenv("FERRY_MAX_QUEUE_SIZE", "1")
+    monkeypatch.setenv("FERRY_QUEUE_TIMEOUT_MS", "10000")
+    c, models = batched(monkeypatch, delay=0.6, wait_ms="0")
+    m, calls = models["dummy"], []
+    orig = m.preprocess
+    m.preprocess = lambda raw: calls.append(raw) or orig(raw)
+    with c:
+        ts = [threading.Thread(target=c.post, args=("/predict/dummy",), kwargs={"json": {"text": i}}) for i in (1, 2, 3)]
+        for t in ts:  # 1 runs, 2 is collected for the next batch, 3 fills the 1-slot queue
+            t.start()
+            time.sleep(0.1)
+        r = c.post("/predict/dummy", json={"text": 4})
+        [t.join() for t in ts]
+    assert r.status_code == 429 and r.headers["retry-after"] == "1"
+    assert calls == [1, 2, 3]  # 4 was refused without being preprocessed
+
+
+def test_per_model_queue_size_override(monkeypatch):
+    monkeypatch.setenv("FERRY_MAX_QUEUE_SIZE_DUMMY", "3")
+    c, _ = batched(monkeypatch)
+    with c:
+        h = c.get("/health").json()
+    assert h["max_queue_size"] == 64 and h["max_queue_sizes"] == {"dummy": 3, "dummyfile": 64}
+
+
 def test_request_stuck_in_queue_is_504(monkeypatch):
     monkeypatch.setenv("FERRY_MAX_BATCH_SIZE", "1")
     monkeypatch.setenv("FERRY_QUEUE_TIMEOUT_MS", "100")

@@ -56,6 +56,11 @@ class Batcher:
             self._fail([self._queue.get_nowait()])
         self._pool.shutdown(wait=True)
 
+    def full(self) -> bool:
+        """True if submit would raise QueueFull right now. A cheap early check only: the queue can fill
+        between this call and submit, so submit's put_nowait stays the authoritative check."""
+        return self._queue is not None and self._queue.full()
+
     async def submit(self, item) -> tuple[dict, int]:
         """Queue one already-preprocessed item; return `(result, batch_size)` where result is its
         postprocessed dict and batch_size is how many items shared its model call.

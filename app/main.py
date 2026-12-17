@@ -93,8 +93,12 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
         threads = configure_torch_threads()
         app.state.batchers = {}
         if mode == "batched":
-            app.state.batchers = {n: Batcher(m, max_batch_size, max_wait_ms, max_queue_size, queue_timeout_ms)
-                                  for n, m in app.state.models.items()}
+            # FERRY_MAX_QUEUE_SIZE_<MODEL> (e.g. _RESNET50) overrides the shared bound for one model: a slow
+            # model needs a smaller queue to drain within the timeout (bound ~= throughput x timeout).
+            app.state.batchers = {
+                n: Batcher(m, max_batch_size, max_wait_ms,
+                           int(os.environ.get(f"FERRY_MAX_QUEUE_SIZE_{n.upper()}", max_queue_size)), queue_timeout_ms)
+                for n, m in app.state.models.items()}
             for b in app.state.batchers.values():
                 b.start()
         app.state.cache = Cache(redis_url, cache_ttl_s) if cache_on else None
@@ -112,22 +116,29 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
                 "serial": serial, "mode": mode, "cache": cache_on}
         if mode == "batched":
             body |= {"max_batch_size": max_batch_size, "max_wait_ms": max_wait_ms,
-                     "max_queue_size": max_queue_size, "queue_timeout_ms": queue_timeout_ms}
+                     "max_queue_size": max_queue_size, "queue_timeout_ms": queue_timeout_ms,
+                     "max_queue_sizes": {n: b.max_queue_size for n, b in request.app.state.batchers.items()}}
         return body
 
     def respond(m, result, batch_size, start, cached):
         return {"model": m.name, "result": result, "batch_size": batch_size,
                 "latency_ms": (time.perf_counter() - start) * 1000, "cached": cached}
 
+    def overloaded():
+        return HTTPException(429, "server is overloaded, retry later", {"Retry-After": "1"})
+
     async def infer_batched(m, raw):
+        batcher = app.state.batchers[m.name]
+        if batcher.full():  # shed before paying for decode/tokenize; submit below is still the real check
+            raise overloaded()
         try:
             item = await asyncio.to_thread(m.preprocess, raw)  # decode/tokenize off the event loop
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
         try:
-            return await app.state.batchers[m.name].submit(item)
-        except QueueFull:
-            raise HTTPException(429, "server is overloaded, retry later", {"Retry-After": "1"}) from None
+            return await batcher.submit(item)
+        except QueueFull:  # filled while we were preprocessing
+            raise overloaded() from None
         except QueueTimeout:
             raise HTTPException(504, "request waited too long in the queue") from None
         except BatcherStopped:
