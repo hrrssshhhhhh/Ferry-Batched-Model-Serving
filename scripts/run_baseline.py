@@ -56,12 +56,16 @@ def preflight(cores: list[int]) -> bool:
 
 def start_server(cores: list[int], serial: bool, torch_threads: int, mode: str = "naive"):
     env = {**os.environ, "FERRY_TORCH_THREADS": str(torch_threads), "FERRY_MODE": mode,
-           "FERRY_MAX_BATCH_SIZE": "8", "FERRY_MAX_WAIT_MS": "5"}
+           "FERRY_MAX_BATCH_SIZE": "8", "FERRY_MAX_WAIT_MS": "5",
+           # Phases 1-2 were measured with an unbounded queue (ResNet p50 was 5.5 s at 100 users); keep
+           # reruns comparable instead of turning them into 429/504s under the Phase 3 defaults.
+           "FERRY_MAX_QUEUE_SIZE": "100000", "FERRY_QUEUE_TIMEOUT_MS": "600000"}
     env.pop("FERRY_SERIAL", None)
     if serial:
         env["FERRY_SERIAL"] = "1"
     psutil.Process().cpu_affinity(cores)  # children inherit affinity
-    proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", "8000", "--log-level", "warning"],
+    proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", "8000", "--log-level", "warning",
+                             "--limit-concurrency", "512"],  # far above the <=100 benchmark users: a safety net only
                             cwd=ROOT, env=env)
     for _ in range(120):
         try:

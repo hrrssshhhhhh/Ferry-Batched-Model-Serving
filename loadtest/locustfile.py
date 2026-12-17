@@ -1,7 +1,7 @@
 import random
 from pathlib import Path
 
-from locust import HttpUser, constant, task
+from locust import HttpUser, constant, constant_throughput, task
 
 DATA = Path(__file__).parent / "data"
 IMAGES = [p.read_bytes() for p in sorted(DATA.glob("*.jpg"))]
@@ -23,3 +23,32 @@ class DistilbertUser(HttpUser):
     @task
     def predict(self):
         self.client.post("/predict/distilbert", json={"text": random.choice(SENTENCES)})
+
+
+class OpenUser(HttpUser):
+    """Open loop for overload runs: each user sends one request every 5 s no matter how slow the
+    server gets, so total arrival rate = users / 5 (for 200 req/s use -u 1000). It stays open loop as
+    long as responses take under 5 s, which the server's 2 s queue timeout keeps true.
+    429 is the expected overload answer: counted under its own name "<path> [429]" and not a
+    failure, so the failure count means only 5xx and connection errors."""
+
+    abstract = True
+    wait_time = constant_throughput(0.2)
+
+    def post(self, path, **kwargs):
+        with self.client.post(path, catch_response=True, **kwargs) as r:
+            if r.status_code == 429:
+                r.request_meta["name"] = f"{path} [429]"
+                r.success()
+
+
+class ResnetOpenUser(OpenUser):
+    @task
+    def predict(self):
+        self.post("/predict/resnet50", files={"file": ("x.jpg", random.choice(IMAGES), "image/jpeg")})
+
+
+class DistilbertOpenUser(OpenUser):
+    @task
+    def predict(self):
+        self.post("/predict/distilbert", json={"text": random.choice(SENTENCES)})
