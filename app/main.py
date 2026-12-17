@@ -73,7 +73,7 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
     max_queue_size = int(os.environ.get("FERRY_MAX_QUEUE_SIZE", "64"))
     queue_timeout_ms = float(os.environ.get("FERRY_QUEUE_TIMEOUT_MS", "2000"))
     cache_on = os.environ.get("FERRY_CACHE") == "1"
-    redis_url = os.environ.get("FERRY_REDIS_URL", "redis://localhost:6379/0")
+    redis_url = os.environ.get("FERRY_REDIS_URL", "redis://127.0.0.1:6379/0")  # not localhost: on Windows it tries ::1 first and stalls ~2 s, past the 0.5 s timeout
     cache_ttl_s = int(os.environ.get("FERRY_CACHE_TTL_S", "3600"))
     lock = threading.Lock()
     threads = 0
