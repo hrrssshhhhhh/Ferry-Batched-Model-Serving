@@ -1,0 +1,248 @@
+# Ferry: what I built and why
+
+Study notes for interviews. Each idea is written twice: first in proper technical language (the way to say it in an interview), then **In simple words** right below it. The file grows with every phase.
+
+Code references point at the real files, so you can open them while reading.
+
+---
+
+## Part 0 · The project in one breath
+
+Ferry is an ML inference server written from scratch in Python. It accepts concurrent HTTP requests for two models (ResNet-50 for image classification, DistilBERT SST-2 for sentiment), groups concurrent requests into batches with a hand-written dynamic batcher, and runs each batch in a single forward pass. Later phases add backpressure, caching, ONNX/INT8 acceleration, live model swaps, monitoring and a cloud deployment. Every design choice is measured with load tests rather than assumed.
+
+**In simple words:** Ferry is a waiter for AI models. Lots of people send it pictures or sentences at the same time. Instead of cooking one order at a time, it collects a few orders that arrived together and cooks them in one go, then hands each person their own plate. Then I measured whether that actually makes things faster.
+
+### Why this project exists
+
+"Design a system that serves a model to many users" is a classic system-design interview question. Most candidates answer from blog posts. Ferry lets me answer with numbers I measured myself, including the cases where my idea did not work.
+
+**In simple words:** Anyone can say "batching makes it faster". I can say "I tried it, here is when it was 25% faster and here is when it was 20% slower, and here is why."
+
+---
+
+## Part 1 · Phase 0: setup
+
+### Python 3.12 + uv, CPU-only PyTorch
+
+The project uses `uv` for dependency and environment management (`pyproject.toml` + `uv.lock`). PyTorch and torchvision are pulled from the `pytorch-cpu` index via `[tool.uv.sources]`, because the default wheels bundle CUDA and are over 2 GB, which would bloat the Docker image in Phase 5.
+
+**In simple words:** `uv` installs the libraries and locks their exact versions so the project runs the same on any machine. I picked the small CPU-only version of PyTorch because my laptop has no usable GPU for this, and the normal version is huge.
+
+### Lock file and reproducibility
+
+`uv.lock` pins every transitive dependency to an exact version and hash. Anyone running `uv sync` gets an identical environment, which matters because benchmark numbers can change between library versions.
+
+**In simple words:** The lock file is a shopping list with exact brands and sizes. If someone else buys from the same list, they get exactly my setup, so my speed numbers can be repeated.
+
+---
+
+## Part 2 · Phase 1: the naive server and baseline numbers
+
+### The Model interface (`app/models/base.py`)
+
+Every model implements one abstract base class with four methods: `load()` (load weights, switch to eval mode), `preprocess(raw)` (one raw request → one model-ready item, raising `ValueError` on bad input), `predict(batch)` (one forward pass over a list of items) and `postprocess(outputs)` (one JSON-serialisable dict per item, in order). The server and batcher only talk to this interface, so adding a model, or swapping PyTorch for ONNX Runtime in Phase 4, does not touch the serving code.
+
+**In simple words:** Every model has to follow the same four-step recipe: get ready, clean up the input, think, and write the answer nicely. Because all models follow the same recipe, the server does not care which model it is talking to. I can plug in a new model like a new appliance into the same socket.
+
+### Why `predict` takes a list, even in the naive server
+
+`predict` always receives a batch (a list of length ≥ 1). The naive server just passes a list of one. This means the batcher needs no special model code: batching is purely a serving concern.
+
+**In simple words:** The model always expects a tray of orders. Without batching, the tray has one order on it. With batching, the tray has eight. The model does not need to know the difference.
+
+### ResNet-50 (`app/models/resnet.py`)
+
+ResNet-50 is a 50-layer convolutional neural network trained on ImageNet (1,000 classes). Preprocessing decodes the JPEG with Pillow, converts it to RGB, then applies the weights' own transforms (resize, centre crop to 224×224, normalise with ImageNet mean/std). `predict` stacks the tensors with `torch.stack` into shape `[batch, 3, 224, 224]` and runs a forward pass under `torch.inference_mode()`. `postprocess` applies softmax and returns the top-5 labels with probabilities.
+
+**In simple words:** ResNet-50 looks at a photo and guesses what's in it out of 1,000 things (cat, car, pizza…). Before it looks, every photo is resized to the same small square so they can be stacked together like a deck of cards. It returns its five best guesses with how sure it is.
+
+### `torch.inference_mode()` and `.eval()`
+
+`.eval()` switches layers like dropout and batch-norm to inference behaviour. `inference_mode()` disables autograd tracking (no gradient graph is built), which saves memory and time. Both are required for correct and fast serving.
+
+**In simple words:** During training the model keeps notes so it can learn from mistakes. When serving, it is not learning anymore, so I tell it to stop keeping notes. That makes it faster and use less memory.
+
+### DistilBERT SST-2 (`app/models/distilbert.py`)
+
+DistilBERT is a distilled (smaller, about 40% fewer parameters, about 60% faster) version of BERT, a transformer language model. The checkpoint used is fine-tuned on SST-2 (Stanford Sentiment Treebank), a binary sentiment task: POSITIVE or NEGATIVE. Preprocessing tokenizes the text into input IDs, truncated at 512 tokens (the model's maximum sequence length).
+
+**In simple words:** DistilBERT reads a sentence and says if it is happy or unhappy. Before reading, the sentence is chopped into word pieces and each piece becomes a number. Anything longer than 512 pieces is cut off because the model cannot read more than that.
+
+### FastAPI, Uvicorn and ASGI
+
+FastAPI is a Python web framework built on Starlette; Uvicorn is the ASGI server that runs it. ASGI (Asynchronous Server Gateway Interface) lets one process handle many connections concurrently on a single event loop. The API has `POST /predict/{model}` (multipart file for ResNet, JSON `{"text": ...}` for DistilBERT) and `GET /health`.
+
+**In simple words:** FastAPI is the menu and the rules for ordering. Uvicorn is the front door that takes the orders in. ASGI is what lets one front desk handle many customers at once instead of finishing one completely before greeting the next.
+
+### The event loop, and `async def` vs plain `def` routes
+
+FastAPI runs `async def` handlers directly on the event loop, so any blocking call inside them (like a 100 ms model forward pass) freezes every other request. Plain `def` handlers are run in a thread pool (AnyIO's default limit is 40 threads), so they run in parallel without blocking the loop. The naive server uses a plain `def` route on purpose.
+
+**In simple words:** The event loop is one very fast receptionist. If the receptionist personally cooks a meal, nobody else gets served until it's done. A plain `def` route hands the cooking to one of about 40 kitchen helpers, so the receptionist stays free.
+
+### What "naive" means here (the fair baseline)
+
+The naive server is parallel and unbatched: each request runs its own `predict([item])` in a thread-pool thread, so up to ~40 model calls run at the same time. This is the fair comparison for batching. An optional serial variant (`FERRY_SERIAL=1`, a lock around the model call) exists as a weaker reference line. Comparing batching against a serial server would inflate the gain.
+
+**In simple words:** To prove batching helps, I compare it against a server that is already doing its best without batching: many requests at once, each on its own. Comparing against a server that does one request at a time would be cheating, like racing a car against someone walking.
+
+### Torch threads (intra-op parallelism) and oversubscription
+
+PyTorch parallelises each operation (for example a matrix multiply) across `torch.get_num_threads()` threads, by default one per core. With 40 concurrent requests each using 10 threads, the OS juggles 400 busy threads on 10 cores: this is oversubscription, and context switching and cache thrashing make everything slower. Setting `FERRY_TORCH_THREADS=1` for the naive server ("tuned naive") gives each request one thread, so ten requests fill ten cores cleanly. `configure_torch_threads()` in `base.py` applies the setting and `/health` reports it.
+
+**In simple words:** Each request can split its work among helpers. If every one of 40 requests grabs 10 helpers, you have 400 helpers fighting over 10 desks, and they waste time swapping seats. Giving each request just one helper means 10 requests sit at 10 desks and just work. The "untuned" server was up to 3× slower only because of this.
+
+### Load testing with Locust (`loadtest/locustfile.py`)
+
+Locust simulates N concurrent users. Each user sends a request, waits for the reply, then sends the next (`wait_time = constant(0)`), which is a closed-loop load model. Inputs are varied (50 JPEGs, 200 sentences) so caches and identical-input effects do not flatter the numbers. Runs are headless with `--csv` for repeatable output.
+
+**In simple words:** Locust is a crowd of fake users. Each fake user orders, waits for the food, then immediately orders again. I give them different photos and sentences so the server can't cheat by remembering the last answer.
+
+### Closed loop vs open loop
+
+In a closed-loop test, the number of users is fixed and each waits for its reply, so a slow server automatically receives fewer requests: load self-regulates. In an open-loop test, requests arrive at a fixed rate regardless of how fast the server replies, which is how real overload happens. Phase 3 and Experiment 4 need open loop (Locust `constant_throughput`) to actually overload the server.
+
+**In simple words:** In my normal tests, customers wait politely for their food before ordering again, so the kitchen can never be truly flooded. Real life isn't polite: new customers keep walking in no matter how slow the kitchen is. To test overload, I need the impolite version.
+
+### Throughput, latency and percentiles (p50 / p95 / p99)
+
+Throughput is successful requests per second. Latency is the time for one request. p50 is the median; p95 means 95% of requests were faster than this; p99 is the slowest 1% boundary. Averages hide the tail: one 10-second request among a hundred 50 ms ones barely moves the average but ruins that user's experience. Production SLOs are written in percentiles.
+
+**In simple words:** Throughput is how many plates leave the kitchen per second. Latency is how long one customer waits. p95 means "95 out of 100 people waited less than this". I care about the slowest people, not the average, because the average hides the person who waited ten minutes.
+
+### Little's Law (a sanity check on my own numbers)
+
+For a stable system, L = λ × W: the number of requests in the system equals throughput times average time in the system. In a closed loop with 50 users, L = 50, so at 22.5 req/s the average latency must be about 50 / 22.5 ≈ 2.2 s. My measured numbers match this, which is a quick way to catch a broken benchmark.
+
+**In simple words:** If 50 people are always in the restaurant and 22 leave per second, each person must be staying about 2 seconds. If my measurements had said 0.1 seconds, I'd know something was broken.
+
+### Benchmark hygiene (`scripts/run_baseline.py`)
+
+The laptop is an Intel i5-13450HX with performance cores (P-cores) and efficiency cores (E-cores). The runner pins the server to logical cores 0–9 and Locust to 10–11 with CPU affinity (Locust's `--processes` is unsupported on Windows), leaving 12–15 for background apps. A 10-second preflight aborts if the laptop is on battery or the benchmark cores are over 15% busy. Every point gets a 30-second discarded warm-up, then a 60-second measured run. Each CSV row records CPU, cores, RAM, commit hash, torch threads and batcher settings.
+
+**In simple words:** A speed test is only fair if the track is the same every time. So the server and the fake users get their own CPU cores and don't fight. The test refuses to run on battery (the laptop slows itself down on battery). It warms up first, like stretching before a race, and writes down every setting so anyone can repeat it.
+
+### Lesson learned: one run is not a result
+
+Early single runs drifted up to 50% between sessions (battery power, busy E-cores). The fix was to repeat runs, alternate the two configurations (naive, batched, naive, batched) so drift hits both equally, and report the median with min–max. The README explicitly marks the old single-run numbers as unreliable instead of quietly deleting them.
+
+**In simple words:** I once got a result that looked amazing (1.8× faster) and it turned out the laptop was just in a different mood that day. Now I run each test several times, take the middle value, and admit when an old number was wrong.
+
+---
+
+## Part 3 · Phase 2: the dynamic batcher (`app/batcher.py`)
+
+### Why batching should help at all
+
+A forward pass has fixed per-call overhead (Python dispatch, kernel launch, memory allocation) and is built from matrix multiplies, which run more efficiently on larger matrices (better cache reuse and SIMD utilisation). Running eight inputs as one `[8, …]` tensor amortises the overhead and turns several small matrix multiplies into one bigger one. On GPUs this effect is huge; on CPUs it is modest.
+
+**In simple words:** Starting the oven has a cost, whatever you bake. Baking eight cookies on one tray costs much less than turning the oven on eight times. On a GPU the tray is enormous; on a CPU the tray is small, so the saving is smaller.
+
+### Dynamic batching: the size-or-timeout rule
+
+Each model has its own `Batcher` with an `asyncio.Queue`. A background task takes the first request, then keeps collecting until either `max_batch_size` items are collected (default 8) or `max_wait_ms` (default 5 ms) has passed since the first item arrived, whichever comes first. This is the same rule as Triton's dynamic batcher and Ray Serve's `@serve.batch`. The deadline is measured from the first item's arrival time (stored with it in the queue), not from when the loop picked it up, so a busy loop does not silently stretch the wait.
+
+**In simple words:** The bus leaves when it's full (8 seats) or when the first passenger has waited 5 ms, whichever happens first. Busy times: full buses leave quickly. Quiet times: a lonely passenger never waits more than 5 ms. The clock starts when the first passenger reaches the stop, not when the driver notices them.
+
+### The trade-off: latency vs throughput
+
+A larger `max_batch_size` and longer `max_wait_ms` increase throughput under load but add queueing delay to each request, especially at low load where a request waits for others that never come. Experiments 2 and 3 measure this curve.
+
+**In simple words:** Waiting longer to fill the bus moves more people per hour but each person waits longer at the stop. There is no free lunch; you pick the balance.
+
+### Futures: how each caller gets its own answer
+
+`submit(item)` creates an `asyncio.Future`, puts `(item, future, arrival_time)` on the queue, and `await`s the future. After the batch runs, the batcher calls `future.set_result(...)` on each entry in order, so result *i* goes to caller *i*. Each caller also gets the `batch_size` it was part of.
+
+**In simple words:** Each customer gets a numbered ticket (the future) and waits. When the batch is cooked, each plate is handed to the matching ticket number. Nobody gets someone else's food.
+
+### Preprocess before queueing
+
+Image decoding and tokenizing happen in each request's handler (`asyncio.to_thread(m.preprocess, raw)` in `app/main.py`), in parallel, off the event loop. Only ready tensors or token IDs enter the queue. Otherwise the single batcher loop would decode every image one by one and become the bottleneck. It also means most bad inputs are rejected with 400 before they can reach a batch.
+
+**In simple words:** Each customer chops their own vegetables before joining the line, so the chef only cooks. If the chef had to chop for everyone, the chef would be the slow part. And if a customer brings rotten vegetables, they're turned away at the door, not in the middle of cooking.
+
+### Inference off the event loop, one worker thread per model
+
+The model call runs via `loop.run_in_executor` on a `ThreadPoolExecutor(max_workers=1)` per model. Off the loop, because a blocking forward pass would freeze all request handling. Exactly one worker, so two batches of the same model never compete for the same cores; the batched server uses all 10 torch threads inside that one call. PyTorch releases the GIL inside its C++ kernels, so this thread does real parallel work.
+
+**In simple words:** One dedicated chef per model, working in the back kitchen so the receptionist stays free. Only one chef, so two batches never fight over the stove. That chef uses all 10 burners for each batch.
+
+### Overlapping collection with execution, then topping up
+
+While batch N runs in the worker thread, the loop is already collecting batch N+1. Before dispatching, it awaits the in-flight batch (wrapped in `asyncio.shield` so cancelling the loop cannot cancel a running batch), then tops up with anything that arrived while the model was busy. Under saturation this produces full batches rather than whatever the 5 ms window caught.
+
+**In simple words:** While the chef cooks one tray, the next tray is being filled. When the chef is free, the waiter grabs everyone else who showed up in the meantime and adds them to the tray, so the chef always cooks a full tray when the restaurant is busy.
+
+### Skipping callers that gave up
+
+When forming a batch, entries whose future is already `done()` (for example the client disconnected or was cancelled) are dropped, so the model never wastes compute on requests nobody is waiting for. Phase 3's per-request timeout builds on this.
+
+**In simple words:** If someone left the restaurant before their food was cooked, don't cook it.
+
+### Dynamic padding for DistilBERT
+
+Transformers need a rectangular tensor, so shorter sentences in a batch are padded. Ferry pads each batch only to its longest sentence (`tokenizer.pad`), not to a fixed 512, and passes an attention mask so the model ignores padding. The padded-token fraction is logged at debug level. The cost: one long sentence in a batch makes every sentence in that batch pay for its length. Sorting or bucketing by length would reduce that (optional, not done).
+
+**In simple words:** To stack sentences like bricks they must be the same length, so short ones get blank filler. I only fill up to the longest sentence in that group, not to the maximum possible size. A "mask" tells the model "ignore the filler". The downside: one very long sentence makes the whole group slow.
+
+### Error isolation: one bad input fails only itself
+
+If a whole batch call raises, `_execute` retries each item alone; each request then gets its own result or its own exception. A single bad input therefore cannot fail seven good requests. `_execute` is written so that it never raises: every future always ends up resolved, so no caller hangs forever.
+
+**In simple words:** If a tray of eight burns, the chef cooks each one separately to find the bad ingredient. Seven people still get food; only the one with the bad order gets an error. And every customer always gets *some* answer, never silence.
+
+### Graceful stop (`Batcher.stop`) and 503
+
+On shutdown the collecting loop is cancelled. A batch already executing finishes and its callers get results; items collected but never dispatched, and anything still queued, fail with `BatcherStopped`, which the API turns into HTTP 503. The thread pool is shut down with `wait=True`. Phase 3 extends this to full graceful shutdown.
+
+**In simple words:** At closing time, food already in the oven is finished and served. People still in line are told politely "we're closed" (503) instead of being left waiting forever.
+
+### Testing with a dummy model (`tests/dummy_model.py`)
+
+Unit tests use a tiny `DummyModel` that doubles numbers and records every batch size it sees, with an optional delay. This lets tests check exact batching behaviour (never above `max_batch_size`, a lone request returns within `max_wait_ms` + inference time, results go to the right caller, a bad item fails alone) in milliseconds, with no model downloads. Tests that load real weights are marked `integration` and excluded by default (`addopts = "-m 'not integration'"`), which also keeps CI fast later.
+
+**In simple words:** To test the waiter, I don't need a real chef. A fake chef that just doubles numbers and writes down tray sizes is enough to prove the waiter is doing its job, and the tests run in a blink.
+
+---
+
+## Part 4 · Phase 2 results, and why they came out this way
+
+### The numbers (repeated runs, 50 users, medians)
+
+| model | tuned naive | batched | ratio |
+|---|---|---|---|
+| DistilBERT | 112 req/s | 140 req/s | 1.25× faster |
+| ResNet-50 | 28.5 req/s | 22.5 req/s | 0.79× (slower) |
+
+**In simple words:** Batching made the sentence model 25% faster and the photo model 20% slower.
+
+### Why ResNet-50 got slower on CPU (likely cause, not yet proven)
+
+ResNet-50 is compute-heavy: each image is already a large convolution workload. With 1 thread per request, 10 concurrent requests keep all 10 cores fully busy with no coordination cost. A batched call instead splits one big workload across 10 intra-op threads, which scales sub-linearly (synchronisation between threads, memory bandwidth limits, serial parts of the graph). On a GPU the opposite holds, because a single image cannot fill thousands of GPU cores.
+
+**In simple words:** Each photo is already a big job. Ten workers each doing one whole photo is perfectly efficient. Ten workers sharing one giant tray of photos have to keep coordinating, and that wastes time. On a GPU, with thousands of tiny workers, one photo can't keep them busy, so batching wins there.
+
+### Why DistilBERT got faster
+
+Short sentences produce small matrix multiplies with high per-call overhead relative to the actual math. Grouping them gives bigger, more efficient matrix operations and amortises Python and dispatch overhead, which outweighs the padding cost.
+
+**In simple words:** Each sentence is a tiny job, so the "turning the oven on" cost is a big part of it. Grouping tiny jobs saves that cost. Photos were big jobs, so there was little overhead to save.
+
+### How to talk about a negative result
+
+The plan's target ("clearly higher than baseline at 50+ users") was met modestly for DistilBERT and not met for ResNet-50. That is reported as-is. A possible follow-up (Phase 2b, not done) is a batched ResNet with two inference workers of 5 threads each, combining batching with some request-level parallelism.
+
+**In simple words:** I didn't hide the bad result. Saying "here is where my idea failed, here is my best explanation, and here is what I'd try next" is more convincing in an interview than claiming everything worked.
+
+---
+
+## Quick interview answers (so far)
+
+- **"Why not just use Triton or Ray Serve?"** They already do dynamic batching; I built my own to understand the mechanics, then modelled the design on theirs (size-or-timeout, max queue delay).
+- **"Why run inference off the event loop?"** A blocking model call on the loop would freeze every other request, including health checks.
+- **"Why one inference thread per model?"** Two concurrent batches would fight over the same cores; one worker using all torch threads is cleaner.
+- **"Why preprocess before queueing?"** Decoding in the batcher serialises it and makes the batcher the bottleneck.
+- **"Why p99 and not average?"** Averages hide the slow tail that real users feel.
+- **"Did batching help?"** Depends on the model and hardware: +25% for DistilBERT, −20% for ResNet-50 on CPU, with repeated runs and a tuned baseline.
+- **"What went wrong along the way?"** Benchmarks invalidated by battery power and busy cores; fixed with core pinning, a preflight check, repeats and medians.
