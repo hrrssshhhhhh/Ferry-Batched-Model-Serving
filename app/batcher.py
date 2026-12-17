@@ -99,10 +99,14 @@ class Batcher:
                 # Collecting overlapped with the previous batch running; wait for it before dispatching.
                 if self._inflight is not None:
                     await asyncio.shield(self._inflight)  # shield: cancelling us must not cancel the batch
+                    # Items may have timed out during that wait; drop them so they do not hold batch slots.
+                    batch = [e for e in batch if not e[1].done()]
                     # The model is free now: top up with whatever arrived while it was busy, so a saturated
                     # server runs full batches instead of whatever the short wait window caught.
                     while len(batch) < self.max_batch_size and not self._queue.empty():
-                        batch.append(self._queue.get_nowait())
+                        e = self._queue.get_nowait()
+                        if not e[1].done():
+                            batch.append(e)
                 live = [e for e in batch if not e[1].done()]  # skip callers that gave up
                 if live:
                     for e in live:
