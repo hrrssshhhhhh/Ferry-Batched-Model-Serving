@@ -41,3 +41,26 @@ uv run python scripts/run_baseline.py $C --torch-threads 10 --out baseline.csv
 uv run python scripts/run_baseline.py $C --mode batched --torch-threads 10
 ```
 The `mode` column is naive-server concurrency (`parallel`); `server_mode` is read from `/health` and says naive or batched.
+
+## Phase 3 overload (`overload.csv`)
+
+Setup: batched server (batch 8, wait 5 ms, 10 torch threads), same machine, core split and preflight as above (preflight passed, on AC). Docker Desktop was running during these runs; its visible processes used about 1% of one core in each measured window (`docker_cpu_pct`; a Hyper-V/WSL VM worker hidden from a non-admin user would not be counted). Open-loop load (`DistilbertOpenUser` / `ResnetOpenUser`, one request per user every 5 s, users spawned at users/5 per second so arrivals are even). Target = about 2x the batched max throughput from the repeats: 280 req/s DistilBERT (1,400 users), 45 req/s ResNet-50 (225 users). A fresh server per run, 30 s warm-up discarded, 60 s measured. Limits on = real defaults (queue 64, timeout 2,000 ms); off = queue 100,000, timeout 600,000 ms. Uvicorn ran with `--limit-concurrency 4096` and `--timeout-keep-alive 30` (reasons below). Runner commit 993f1a8: `uv run python -m scripts.run_overload`.
+
+| model | limits | arrival req/s (target) | 200 | 429 | 504 | 5xx other / conn. errors | 200/s | 200 p50 / p95 / p99 (s) | server alive, /health ok | RSS MB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| distilbert | on | 279.8 (280) | 4,056 | 12,687 | 0 | 0 / 0 | 67.6 | 0.79 / 1.70 / 1.90 | yes, yes | 900 |
+| distilbert | on (repeat) | 280.8 (280) | 5,008 | 11,792 | 0 | 0 / 0 | 83.5 | 0.54 / 0.89 / 1.00 | yes, yes | 910 |
+| distilbert | off | 98.4 (280, not reached) | 5,856 | 0 | 0 | 0 / 0 | 97.6 | 12.0 / 16.0 / 17.0 | yes, yes | 933 |
+| resnet50 | on | 44.4 (45) | 1,250 | 794 | 597 | 0 / 0 | 20.8 | 1.9 / 2.5 / 2.6 | yes, yes | 1,316 |
+| resnet50 | on (repeat) | 44.3 (45) | 1,163 | 838 | 638 | 0 / 0 | 19.4 | 1.9 / 2.5 / 2.5 | yes, yes | 1,269 |
+| resnet50 | off | 16.5 (45, not reached) | 975 | 0 | 0 | 0 / 0 | 16.3 | 12.0 / 14.0 / 15.0 | yes, yes | 1,292 |
+
+What this shows, and no more:
+- The server never crashed: no 5xx, no connection errors, /health answered after every run, memory flat at about 0.9 GB (DistilBERT) and 1.3 GB (ResNet).
+- DistilBERT meets the Phase 3 "Done when" (every answer 200 or 429) at 2x load. ResNet-50 does not: about 23% of requests got 504. With ResNet at about 20 req/s, a full queue of 64 takes about 3 s to drain, longer than the 2 s timeout, so a request admitted at the back of the queue times out instead of being turned away with 429. A queue bound below throughput x timeout (about 40 for ResNet here) would turn those 504s into 429s; not tested.
+- With limits on, the 200 rate under overload is below the closed-loop max: 68-84 req/s vs about 140 for DistilBERT, about 20 vs 22.5 for ResNet. Rejecting costs work too: each request is decoded/tokenized before the queue check, and the event loop handles 280 req/s. The two DistilBERT limits-on runs differ by about 20% in 200/s and 2x in p95, so treat single numbers loosely.
+- Limits off: nothing is rejected but every request waits 12-17 s. Once responses take longer than the 5 s send period, each user sends its next request as soon as the last returns, so the load becomes closed loop and the 2x arrival rate was not reached (98 and 16.5 req/s). These rows show the latency cost of an unbounded queue, not behavior at 2x. DistilBERT limits-off gave more 200/s (97.6) than limits-on; a likely reason (not tested) is the rejection overhead above.
+
+Two settings had to change from the README's server command for this test to measure the queue:
+- `--limit-concurrency 512` counts open connections, and each Locust user keeps one open. A 25 s DistilBERT probe at 1,400 users with 512 got 4,402 Uvicorn 503s out of 7,000 requests. Not used for the table.
+- Uvicorn's default keep-alive timeout is 5 s, the same as each user's send period, so the server closed idle connections just as clients reused them. A 30 s probe with the default got 117 connection resets/aborts out of 8,383 requests, in bursts; with `--timeout-keep-alive 30` it got none. Real clients with a different request pattern would see this less, but any client reusing a connection idle for about 5 s can hit it.
