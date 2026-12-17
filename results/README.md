@@ -65,4 +65,27 @@ Two settings had to change from the README's server command for this test to mea
 - `--limit-concurrency 512` counts open connections, and each Locust user keeps one open. A 25 s DistilBERT probe at 1,400 users with 512 got 4,402 Uvicorn 503s out of 7,000 requests. Not used for the table.
 - Uvicorn's default keep-alive timeout is 5 s, the same as each user's send period, so the server closed idle connections just as clients reused them. A 30 s probe with the default got 117 connection resets/aborts out of 8,383 requests, in bursts; with `--timeout-keep-alive 30` it got none. Real clients with a different request pattern would see this less, but any client reusing a connection idle for about 5 s can hit it.
 
-Follow-up (not yet measured): these results led to three changes after commit 3d2f941. The server now refuses with 429 before preprocessing when a model's queue is full (7a253af); `FERRY_MAX_QUEUE_SIZE_<MODEL>` sets a per-model bound, with the sizing rule in the main README (7a253af; the runner records the bound actually used, 38fd604); and the README server command now has `--timeout-keep-alive 30`. The table above was measured before these changes. A re-run of the limits-on rows (ResNet-50 with `FERRY_MAX_QUEUE_SIZE_RESNET50=24`, DistilBERT at 64) is pending; until then, ResNet-50 does not meet the "only 200 or 429" Done-when.
+Follow-up (not yet measured): these results led to three changes after commit 3d2f941. The server now refuses with 429 before preprocessing when a model's queue is full (7a253af); `FERRY_MAX_QUEUE_SIZE_<MODEL>` sets a per-model bound, with the sizing rule in the main README (7a253af; the runner records the bound actually used, 38fd604); and the README server command now has `--timeout-keep-alive 30`. The table above was measured before these changes.
+
+### Re-run after fixes (`overload_rerun.csv`, `overload_rerun_distilbert.csv`)
+
+Setup: server and runner at commit 6ebe6d7 (includes 7a253af, 38fd604), limits on only, everything else as above (preflight passed, on AC, Docker Desktop running, its visible processes about 1% of one core per measured window). ResNet-50 with `FERRY_MAX_QUEUE_SIZE_RESNET50=24`, DistilBERT at the default 64; `max_queue` in the CSVs is read back from `/health` and says 24 and 64. Two runs per model, a fresh server each.
+
+```powershell
+$env:FERRY_MAX_QUEUE_SIZE_RESNET50="24"
+uv run python -m scripts.run_overload --models resnet50 --users resnet50=225 --limits on,on --out overload_rerun.csv
+Remove-Item Env:FERRY_MAX_QUEUE_SIZE_RESNET50
+uv run python -m scripts.run_overload --models distilbert --users distilbert=1400 --limits on,on --out overload_rerun_distilbert.csv
+```
+
+| model | limits | arrival req/s (target) | 200 | 429 | 504 | 5xx other / conn. errors | 200/s | 200 p50 / p95 / p99 (s) | server alive, /health ok | RSS MB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| distilbert | on (queue 64) | 280.6 (280) | 5,006 | 11,794 | 0 | 0 / 0 | 83.4 | 0.47 / 0.78 / 0.89 | yes, yes | 895 |
+| distilbert | on (queue 64, repeat) | 280.5 (280) | 5,180 | 11,620 | 0 | 0 / 0 | 86.3 | 0.50 / 0.83 / 0.95 | yes, yes | 894 |
+| resnet50 | on (queue 24) | 44.7 (45) | 1,317 | 1,359 | 0 | 0 / 0 | 22.0 | 1.4 / 1.9 / 2.1 | yes, yes | 1,191 |
+| resnet50 | on (queue 24, repeat) | 44.7 (45) | 1,191 | 1,485 | 0 | 0 / 0 | 19.9 | 1.7 / 2.1 / 2.3 | yes, yes | 1,165 |
+
+What this shows, and no more:
+- ResNet-50 now meets the Done-when: every answer was 200 or 429 in both runs (0 of 5,352 got 504, against about 23% before). The 200 rate did not drop: 22.0 and 19.9 req/s vs 20.8 and 19.4 before. p50 for 200s fell from 1.9 s to 1.4-1.7 s, since requests wait behind a shorter queue. p99 (2.1-2.3 s) sits at the 2 s timeout, so 24 has little margin; it held in these two runs only.
+- DistilBERT still meets the Done-when (0 504). 200/s was 83.4 and 86.3, vs 67.6 and 83.5 before. Both new runs are at the top of the old range, and the two new runs agree more closely (about 3% apart vs about 20%), but the old repeat already reached 83.5, so with two runs each this is not a clear improvement from the 429-before-preprocessing change. It is still well below the closed-loop max of about 140 req/s.
+- No 5xx, no connection errors, server alive and /health ok after every run.
