@@ -413,6 +413,56 @@ What it shows:
 
 ---
 
+## Part 6 · Phase 4 (chunk A): ONNX Runtime and INT8
+
+Phase 4 asks whether a faster inference engine and 8-bit weights make the same server faster, and what they cost in accuracy. Code: `app/models/onnx_backend.py`, `scripts/export_onnx.py`, `scripts/check_accuracy.py`, `scripts/run_onnx.py`. Live model swap (the model registry) is the second half of Phase 4 and is not done yet.
+
+**In simple words:** Same restaurant, same waiters, same line rules. I only changed the kitchen: first a faster stove (ONNX Runtime), then smaller, rougher ingredients (INT8). Then I checked whether the food still tastes right and whether it comes out faster.
+
+### ONNX and ONNX Runtime
+
+ONNX is a file format for a trained network: the graph of operations plus the weights, independent of the framework that trained it. ONNX Runtime (ORT) is an inference engine that loads that file, rewrites the graph (constant folding, fusing Conv+BatchNorm+ReLU or the attention block's MatMuls into bigger kernels) and runs it with its own CPU kernels. PyTorch eager mode runs one Python-dispatched operator at a time; ORT sees the whole graph up front, so it can fuse and plan memory. The usual result on CPU is the same outputs, sometimes faster.
+
+**In simple words:** PyTorch follows the recipe one line at a time, reading each step as it goes. ONNX is the recipe written down in full; ONNX Runtime reads the whole thing first, notices which steps can be done together, and then cooks.
+
+### Exporting: one exporter for both models (`scripts/export_onnx.py`)
+
+Both models are exported with `torch.onnx.export(..., dynamo=True)`, the default and maintained exporter in the installed PyTorch (2.15). It traces the model with `torch.export` and needs `dynamic_shapes` to keep a dimension variable: batch for both models (the batcher sends 1 to 8 items), and sequence length for DistilBERT (dynamic padding means every batch has a different length). The example input uses batch 2, because an exporter that sees batch 1 may treat it as a constant. Files are saved as one `.onnx` each (`external_data=False`; both are far below protobuf's 2 GB limit) under `models/<name>/onnx-<precision>/model.onnx`, which `.gitignore` already excludes.
+
+The plan said to use Hugging Face Optimum for DistilBERT. It does not work here: every `optimum-onnx` release pins `transformers < 4.58`, and the older `optimum` that does install fails to import with transformers 5.x. Downgrading transformers would change the model stack Phases 1-3 were measured on, so both models use the same PyTorch exporter instead. A side benefit: one export path to understand and test.
+
+**In simple words:** To get the recipe written down, I used PyTorch's own tool for both models. The plan said to use a Hugging Face tool for the text model, but it only works with older library versions than mine. I marked "how many orders" and, for text, "how long the sentence is" as blanks to fill in later, so the written recipe works for any batch.
+
+### One backend switch, same Model interface (`FERRY_BACKEND`)
+
+`ResNet50Onnx` and `DistilBertOnnx` subclass the PyTorch models and override only `load()` and `predict()`. Preprocessing (decode, resize, tokenize) and postprocessing (softmax, top-5, labels) are inherited, so the batcher, the API and the tests don't change, and an accuracy difference can only come from the model run itself. `FERRY_BACKEND=torch|onnx|onnx-int8` picks the classes at startup; PyTorch stays the default. Each backend has its own `version` string, because the cache key includes the version and an INT8 answer must not be served for a PyTorch request.
+
+**In simple words:** I swapped the stove but kept the same people taking orders and plating the food. If the food changes, it can only be the stove.
+
+### Threads in ONNX Runtime
+
+ORT keeps its own thread pool, separate from PyTorch's. `intra_op_num_threads` is set from the same `FERRY_TORCH_THREADS` setting (10 in the benchmark, one per server core), and `inter_op_num_threads = 1` (run graph nodes one after another; the batcher already runs one batch at a time per model). The count is set explicitly for two reasons: ORT's default is one thread per physical core, which is not what the benchmark pins, and with the default ORT may pin its threads to cores itself, which could ignore the core split between server and Locust. Each ORT session has its own pool, so the two loaded models have two pools of 10; only one model is under load in each benchmark run.
+
+**In simple words:** The new stove brings its own cooks. I told it exactly how many (10, one per burner I gave the server) so it doesn't hire extra cooks who'd fight for the same burners, or wander over to the load tester's burners.
+
+### INT8 quantization: dynamic vs static
+
+Quantization stores weights (and, for static, activations) as 8-bit integers with a scale and zero point per tensor or per channel, instead of 32-bit floats: four times smaller, and integer matrix multiplies are faster on CPUs with VNNI instructions (this i5-13450HX has AVX-VNNI).
+- **Dynamic (DistilBERT):** weights are converted to INT8 once; the range of each activation is measured at run time, per batch. No calibration data needed. It suits Transformers, whose activations vary a lot between inputs, and their time is mostly in MatMuls.
+- **Static (ResNet-50):** activation ranges are measured once, ahead of time, by running calibration images through the model (MinMax over 100 Imagenette training images, 10 per class, never used in the accuracy check), and stored in the model. Saves the run-time range computation; suits CNNs. Format: QDQ (QuantizeLinear/DequantizeLinear pairs that ORT fuses into integer kernels), unsigned 8-bit activations, signed 8-bit per-channel weights, which is ORT's recommended setup for x86.
+
+Both go through ORT's `quant_pre_process` first (shape inference and graph cleanup). Its symbolic-shape pass fails on the exported DistilBERT graph ("Incomplete symbolic shape inference"), so that pass is skipped for DistilBERT only. A second trap: a save inside the quantization tools dropped a 260 MB `<uuid>.data` file into the current directory (the repo root), so quantization now runs inside a temporary directory.
+
+**In simple words:** INT8 is like rounding every ingredient to the nearest whole gram instead of weighing to the milligram: lighter to carry, quicker to measure, a little less precise. For the text model, I round the ingredients once and measure the sauce fresh each time (dynamic). For the image model, I taste 100 sample dishes first to learn the usual range of every sauce, then fix the measuring cups in advance (static).
+
+### How the accuracy check works (`scripts/check_accuracy.py`)
+
+Labelled data, downloaded by `scripts/fetch_eval_data.py` into `data/` (gitignored): Imagenette validation (3,925 images from 10 ImageNet classes; ImageNet-val itself is gated) and SST-2 validation (872 sentences). Every backend runs the server's own `preprocess` and `predict` in batches of 32. Reported per backend: top-1 accuracy (for ResNet over all 1,000 classes, so confusing a tench with any other fish counts as wrong), how often its top-1 agrees with PyTorch's, and the largest logit difference from PyTorch. Agreement is the more sensitive number: two backends can have the same accuracy while getting different images right.
+
+**In simple words:** I gave each kitchen the same 3,925 photos and 872 sentences with known answers, and counted correct answers. I also counted how often each one gave the same answer as the original kitchen, which shows changes even when the total score happens to stay the same.
+
+---
+
 ## Quick interview answers (so far)
 
 - **"Why not just use Triton or Ray Serve?"** They already do dynamic batching; I built my own to understand the mechanics, then modelled the design on theirs (size-or-timeout, max queue delay).
