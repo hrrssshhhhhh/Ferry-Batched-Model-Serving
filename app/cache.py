@@ -29,6 +29,13 @@ class Cache:
             h.update(len(part).to_bytes(8, "big") + part)  # length-prefixed so fields cannot run together
         return "ferry:" + h.hexdigest()
 
+    async def check(self) -> None:
+        """Startup check: fail-open hides an unreachable Redis as silent misses, so say it once, loudly."""
+        try:
+            await self.redis.ping()
+        except Exception as e:
+            log.error("cache ON but Redis is unreachable, every request will be a miss: %r", e)
+
     async def get(self, key: str) -> dict | None:
         try:
             value = await self.redis.get(key)

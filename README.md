@@ -44,7 +44,7 @@ Sizing the queue: a request admitted at the back waits for the running batch, th
 Result cache (both modes, OFF by default; keep it off for benchmarks, since repeated load-test inputs would all be hits):
 
 - `FERRY_CACHE=1` turns it on; `FERRY_REDIS_URL` (default `redis://127.0.0.1:6379/0`, not `localhost`: on Windows that tries IPv6 first and stalls about 2 s, longer than the 0.5 s Redis timeout, so every cache call fails open); `FERRY_CACHE_TTL_S` (default 3600).
-- Key: sha256 of model name + model version + raw input, checked before preprocessing. Responses carry `"cached": true/false`; a hit reports `batch_size: 0`. If Redis is down the server logs a warning and serves uncached; Redis calls time out after 0.5 s with no retries, and a miss makes two calls (get, then set), so an outage can add up to about 1 s per request. `/health` shows `"cache"`.
+- Key: sha256 of model name + model version + raw input, checked before preprocessing. Responses carry `"cached": true/false`; a hit reports `batch_size: 0`. If Redis is down the server logs a warning and serves uncached (and logs an error at startup if it cannot reach Redis, so a wrong URL is not silent); Redis calls time out after 0.5 s with no retries, and a miss makes two calls (get, then set), so an outage can add up to about 1 s per request. `/health` shows `"cache"`.
 
 Input limits: uploads (the whole multipart body) up to 5 MiB, text up to 2,000 characters (JSON body up to 64 KiB); both are checked against Content-Length and against the bytes actually received. Pillow's `MAX_IMAGE_PIXELS` is set to 25 MP: images between 25 and 50 megapixels only log a `DecompressionBombWarning` and are processed; images over 50 megapixels are refused with 400.
 

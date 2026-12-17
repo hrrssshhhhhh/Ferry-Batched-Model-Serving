@@ -102,6 +102,8 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
             for b in app.state.batchers.values():
                 b.start()
         app.state.cache = Cache(redis_url, cache_ttl_s) if cache_on else None
+        if app.state.cache is not None:
+            await app.state.cache.check()
         yield
         for b in app.state.batchers.values():
             await b.stop()

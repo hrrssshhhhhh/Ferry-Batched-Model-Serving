@@ -49,6 +49,7 @@ def test_redis_outage_never_fails_a_request(monkeypatch, mode, caplog):
         rs = [c.post("/predict/dummy", json={"text": 4}) for _ in range(2)]
     assert all(r.status_code == 200 and r.json()["cached"] is False for r in rs)
     assert "cache get failed" in caplog.text and "cache set failed" in caplog.text
+    assert "Redis is unreachable" in caplog.text
 
 
 def test_key_covers_name_version_and_input():
