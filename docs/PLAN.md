@@ -131,11 +131,11 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 
 ### Phase 3 — Reliability: backpressure, timeouts, cache (week 3)
 
-- [ ] Bounded queue (`max_queue_size`): when full, return HTTP 429 with a `Retry-After` header instead of queueing forever
-- [ ] Requests that never reach your code also need limits: start Uvicorn with `--limit-concurrency`, cap the upload size (for example 5 MB images, 2,000-character text), and set Pillow's `Image.MAX_IMAGE_PIXELS` so an oversized image cannot exhaust memory
-- [ ] Per-request timeout: a request that waits too long in the queue gets 504 and is skipped. It can only be dropped while still queued; once its batch is running it finishes. When forming a batch, skip any request whose future is already cancelled or done
+- [x] Bounded queue (`max_queue_size`): when full, return HTTP 429 with a `Retry-After` header instead of queueing forever
+- [x] Requests that never reach your code also need limits: start Uvicorn with `--limit-concurrency`, cap the upload size (for example 5 MB images, 2,000-character text), and set Pillow's `Image.MAX_IMAGE_PIXELS` so an oversized image cannot exhaust memory
+- [x] Per-request timeout: a request that waits too long in the queue gets 504 and is skipped. It can only be dropped while still queued; once its batch is running it finishes. When forming a batch, skip any request whose future is already cancelled or done
 - [ ] Redis result cache keyed by a hash of model name + version + input; return cached results instantly. Add a setting to turn it off: the cache stays OFF in all five experiments, because repeated load-test inputs would turn every request into a cache hit and inflate the numbers. Measure the cache in its own small run (hit ratio and latency with a realistic repeat rate)
-- [ ] Graceful shutdown: finish in-flight batches before the server stops
+- [x] Graceful shutdown: finish in-flight batches before the server stops
 
 **Done when:** at 2× the max load the server answers every request with 200 or 429 and never crashes.
 
