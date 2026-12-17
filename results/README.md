@@ -89,3 +89,26 @@ What this shows, and no more:
 - ResNet-50 now meets the Done-when: every answer was 200 or 429 in both runs (0 of 5,352 got 504, against about 23% before). The 200 rate did not drop: 22.0 and 19.9 req/s vs 20.8 and 19.4 before. p50 for 200s fell from 1.9 s to 1.4-1.7 s, since requests wait behind a shorter queue. p99 of the 200s (2.1-2.3 s) is above 2 s because it includes preprocessing and the request's own batch run, which the queue timer does not cover; the margin on the queue wait itself was not measured, and 24 held in these two runs only.
 - DistilBERT still meets the Done-when (0 504). 200/s was 83.4 and 86.3, vs 67.6 and 83.5 before. Both new runs are at the top of the old range, and the two new runs agree more closely (about 3% apart vs about 20%), but the old repeat already reached 83.5, so with two runs each this is not a clear improvement from the 429-before-preprocessing change. It is still well below the closed-loop max of about 140 req/s.
 - No 5xx, no connection errors, server alive and /health ok after every run.
+
+## Phase 3 cache against a real Redis (`cache.csv`)
+
+Setup: batched server (batch 8, wait 5 ms, 10 torch threads, Phase 1-2 queue settings from `start_server`), same machine, core split and preflight as above (preflight passed, on AC). Redis 7 (`redis:7-alpine`) in Docker Desktop on WSL2, bound to 127.0.0.1 only, flushed before every run. Closed loop, 10 users, `DistilbertCacheUser` / `ResnetCacheUser`: each request repeats an input sent earlier (picked uniformly from everything sent so far in that Locust process) with probability 0.25, otherwise sends a new unique one (a sentence plus a random 8-hex tag; an image plus 8 random bytes after the JPEG end marker, same picture, new key). The cache-off runs send the same workload to a server without the cache. Off and on alternate, 3 runs each, a fresh server per run, 30 s warm-up discarded, 60 s measured. Runner commit 3faf0b2: `uv run python -m scripts.run_cache`.
+
+Why 25% repeats: the load-test sets are 200 sentences and 50 images, so sending them as-is would give a hit ratio near 100% and measure Redis only. A quarter of traffic repeating is an assumption, not a measured production rate; it is a middle case between "every input is new" (the cache only costs) and a small fixed set (every request hits).
+
+Medians of 3 runs (all runs in `cache.csv`; latencies in ms):
+
+| model | cache | req/s | hit ratio | p50 / p95 / p99 all | hit p50 / p95 | miss p50 / p95 | Docker CPU (% of one core) |
+|---|---|---|---|---|---|---|---|
+| distilbert | off | 96.1 | 0 | 100 / 130 / 150 | - | 100 / 130 | 9 |
+| distilbert | on | 116.5 (1.21x) | 24.4% | 110 / 130 / 150 | 5 / 9 | 110 / 130 | 42 |
+| resnet50 | off | 20.4 | 0 | 480 / 590 / 640 | - | 480 / 590 | 10 |
+| resnet50 | on | 24.3 (1.19x) | 23.8% | 510 / 620 / 680 | 10 / 15 | 520 / 640 | 18 |
+
+What this shows, and no more:
+- Hit ratio was close to the 25% repeat rate (23.8-24.9% except one ResNet run at 20.9%; it is a bit below 25% because the first requests have nothing to repeat). A hit is answered in 5 ms (DistilBERT) and 10 ms (ResNet, which uploads about 56 KB per request) at p50, against 100-500 ms for a model call.
+- Throughput rose about 20% for both models; the ideal for 24% hits is 1 / 0.76 = 1.32x. p50 and p95 over all requests did not fall: with 76% misses, the median request is a miss. In a closed loop the hits send their next request sooner, so the server gets more model work and misses wait slightly longer (+10 ms DistilBERT, +40 ms ResNet at p50). The cache helps the repeated requests and total throughput, not the latency of new inputs.
+- The first ResNet cache-on run gave no gain (20.9 req/s, miss p95 860 ms); the other two gave 24.3 and 25.3. Not explained; the median uses all three.
+- Over 6 cache-on runs (about 23,000 requests), 1 Redis `get` timed out (over 0.5 s) and was served as a miss, as designed.
+- Docker Desktop's visible processes used about 42% of one core during DistilBERT cache-on runs (about 9% with the cache off). That CPU is not pinned away from the benchmark cores, so the cache-on numbers carry some extra noise.
+- Before this run the default `FERRY_REDIS_URL` was `redis://localhost:6379/0`. On this Windows machine `localhost` tries IPv6 `::1` first and took about 2 s to fall back to 127.0.0.1, longer than the 0.5 s timeout, so every cache call failed open (a 15 s smoke test: 0 hits, every request about 1.1 s). The default is now `redis://127.0.0.1:6379/0` (9159c2c). The fakeredis tests could not catch this.
