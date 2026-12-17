@@ -57,3 +57,12 @@ def test_key_covers_name_version_and_input():
     assert Cache.key(a, 4) == Cache.key(DummyModel(), 4)
     assert len({Cache.key(a, 4), Cache.key(b, 4), Cache.key(a, 5), Cache.key(a, "4"), Cache.key(DummyFileModel(), 4)}) == 5
     assert Cache.key(DummyFileModel(), b"4") != Cache.key(DummyFileModel(), "4")
+
+
+def test_corrupt_cache_value_is_a_miss(monkeypatch, caplog):
+    server = fakeredis.FakeServer()
+    c, models = cached_client(monkeypatch, "batched", server)
+    fakeredis.FakeRedis(server=server).set(Cache.key(models["dummy"], 4), b"not json")
+    with caplog.at_level(logging.WARNING, logger="app.cache"), c:
+        r = c.post("/predict/dummy", json={"text": 4})
+    assert r.status_code == 200 and r.json()["cached"] is False and r.json()["result"] == {"value": 8}

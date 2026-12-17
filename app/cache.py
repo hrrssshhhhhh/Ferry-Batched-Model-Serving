@@ -32,10 +32,10 @@ class Cache:
     async def get(self, key: str) -> dict | None:
         try:
             value = await self.redis.get(key)
+            return None if value is None else json.loads(value)
         except Exception as e:
             log.warning("cache get failed, treating as miss: %r", e)
             return None
-        return None if value is None else json.loads(value)
 
     async def set(self, key: str, result: dict) -> None:
         try:
