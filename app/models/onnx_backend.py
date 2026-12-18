@@ -13,7 +13,6 @@ from app.models.distilbert import MODEL_ID, DistilBert
 from app.models.resnet import ResNet50
 
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
-PRECISIONS = ("fp32", "int8")
 EXPORT_HINT = "run `uv run python -m scripts.export_onnx`"
 
 
@@ -59,9 +58,9 @@ def load_onnx(m, current: str) -> None:
 
 
 class ResNet50Onnx(ResNet50):
-    def __init__(self, precision: str = "fp32"):
+    def __init__(self, folder: str = "onnx-fp32"):
         super().__init__()
-        self.folder = f"onnx-{precision}"
+        self.folder = folder  # models/<name>/<folder>/, e.g. onnx-fp32 or onnx-int8
         self.version = f"{ResNet50.version}-{self.folder}"  # INT8 outputs differ, so cache keys must too
         self.session = None
         self.threads = None
@@ -74,9 +73,9 @@ class ResNet50Onnx(ResNet50):
 
 
 class DistilBertOnnx(DistilBert):
-    def __init__(self, precision: str = "fp32"):
+    def __init__(self, folder: str = "onnx-fp32"):
         super().__init__()
-        self.folder = f"onnx-{precision}"
+        self.folder = folder  # models/<name>/<folder>/, e.g. onnx-fp32 or onnx-int8
         self.version = f"{DistilBert.version}-{self.folder}"
         self.session = None
         self.threads = None

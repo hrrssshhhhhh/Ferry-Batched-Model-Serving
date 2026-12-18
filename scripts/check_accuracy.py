@@ -30,9 +30,9 @@ BATCHES = (1, 8)  # 8 = FERRY_MAX_BATCH_SIZE default in app/main.py (and what st
 # Imagenette's 10 WordNet ids -> ImageNet-1k class index (names checked against torchvision categories).
 WNID_TO_IDX = {"n01440764": 0, "n02102040": 217, "n02979186": 482, "n03000684": 491, "n03028079": 497,
                "n03394916": 566, "n03417042": 569, "n03425413": 571, "n03445777": 574, "n03888257": 701}
-BACKENDS = {"resnet50": {"torch": ResNet50, "onnx-fp32": lambda: ResNet50Onnx("fp32"), "onnx-int8": lambda: ResNet50Onnx("int8")},
-            "distilbert": {"torch": DistilBert, "onnx-fp32": lambda: DistilBertOnnx("fp32"),
-                           "onnx-int8": lambda: DistilBertOnnx("int8")}}
+BACKENDS = {"resnet50": {"torch": ResNet50, "onnx-fp32": lambda: ResNet50Onnx("onnx-fp32"), "onnx-int8": lambda: ResNet50Onnx("onnx-int8")},
+            "distilbert": {"torch": DistilBert, "onnx-fp32": lambda: DistilBertOnnx("onnx-fp32"),
+                           "onnx-int8": lambda: DistilBertOnnx("onnx-int8")}}
 
 
 def samples(model: str):
