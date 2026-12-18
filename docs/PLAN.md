@@ -190,6 +190,19 @@ A small web page that a recruiter or professor can open and understand in 10 sec
 
 **Done when:** a friend opens the Vercel link on their phone, runs a prediction and the 100-user burst, and can tell you what batching did.
 
+## Open questions (found in Phase 4, not yet resolved)
+
+Each item names the phase where it should be settled. Details and numbers are in `results/README.md` ("Phase 4") and `docs/LEARNING.md` (Parts 6 and 6b).
+
+- [ ] **Phase 5:** Run the server as a single uvicorn worker: live-swap state lives in one process, so with several workers an activate call reaches only one of them. Pass `FERRY_ADMIN_TOKEN` when the container starts, never in the Dockerfile or image
+- [ ] **Phase 5:** Label metrics by the version that served each request (the `version` field), not by `/health`'s `backend`, which only shows the startup backend
+- [ ] **Before the Phase 6 benchmarks:** Find out what uses 2.3–4.1 cores during every run (mostly `WmiPrvSE`, CIMWin32 provider, about 1.9 cores, busy only under load). Test: plain CPU load with no server and watch `WmiPrvSE`; if it rises, a monitoring app (Dell/Alienware) is reacting to load, so quit it for benchmark runs
+- [ ] **Phase 6, Experiments 1–3:** Batching loses to the naive server (1 thread per request, many in parallel) in 5 of 6 cases at 50 users; only PyTorch DistilBERT gains (1.21x). Untested hypotheses: one call over 10 threads scales worse than 10 one-thread calls; DistilBERT batches pad to the longest sentence. Try several smaller batches in parallel (for example 2–3 batch workers with 3–5 threads each)
+- [ ] **Phase 6, Experiment 1:** Re-record the naive baselines (`baseline_threads1.csv`, `baseline.csv`): they were measured with thread spin-waiting on
+- [ ] **Before making DistilBERT INT8 a default:** Dynamic INT8 gives a different answer for 17 of 872 sentences depending on their batch-mates, and the cache keeps whichever answer came first. Options: serve fp32, try static INT8, or accept and document it
+- [ ] **Phase 6 (optional):** ResNet INT8 accuracy was calibrated and tested on the same 10 Imagenette classes; check on ImageNet-V2 for a general claim
+- [ ] **Later (low priority):** Review nits from chunk B: a swap call cancelled mid-load releases the 409 guard while the load continues; the old model is freed on the event-loop thread (millisecond blip)
+
 ## Experiments and metrics
 
 Five experiments turn the project from "I built a server" into "I measured what each design choice buys". Run each one at least 3 times on the same machine and report the median.
