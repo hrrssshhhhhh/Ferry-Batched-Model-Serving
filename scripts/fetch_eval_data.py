@@ -22,7 +22,7 @@ CALIB_PER_CLASS = 10
 def fetch_imagenette():
     out = DATA / "imagenette"
     calib_counts = {}
-    with urllib.request.urlopen(IMAGENETTE_URL) as resp, tarfile.open(fileobj=resp, mode="r|gz") as tar:
+    with urllib.request.urlopen(IMAGENETTE_URL, timeout=60) as resp, tarfile.open(fileobj=resp, mode="r|gz") as tar:
         for member in tar:  # streamed: members arrive in archive order, nothing seeks
             parts = Path(member.name).parts  # imagenette2-320/<split>/<wnid>/<file>.JPEG
             if not member.isfile() or len(parts) != 4 or not parts[3].endswith(".JPEG"):
@@ -48,7 +48,7 @@ def fetch_imagenette():
 def fetch_sst2():
     rows, offset = [], 0
     while True:
-        page = json.load(urllib.request.urlopen(f"{SST2_URL}&offset={offset}&length=100"))
+        page = json.load(urllib.request.urlopen(f"{SST2_URL}&offset={offset}&length=100", timeout=60))
         rows += [{"sentence": r["row"]["sentence"], "label": r["row"]["label"]} for r in page["rows"]]
         offset += 100
         if offset >= page["num_rows_total"]:

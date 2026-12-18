@@ -29,6 +29,7 @@ def test_health():
     assert body["status"] == "ok"
     assert body["models"] == ["dummy", "dummyfile"]
     assert body["torch_threads"] >= 1
+    assert body["ort_threads"] is None  # PyTorch-style models: no ONNX Runtime session
     assert body["serial"] is False
 
 

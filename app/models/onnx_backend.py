@@ -1,5 +1,7 @@
 """ONNX Runtime backend: same preprocess/postprocess as the PyTorch models, only load() and predict() differ.
-Model files come from scripts/export_onnx.py: models/<name>/onnx-<precision>/model.onnx."""
+Model files come from scripts/export_onnx.py: models/<name>/<version>/model.onnx plus manifest.json, where <version> is
+the folder name (onnx-fp32, onnx-int8) and the manifest records which source weights the file was exported from."""
+import json
 import os
 from pathlib import Path
 
@@ -12,16 +14,28 @@ from app.models.resnet import ResNet50
 
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 PRECISIONS = ("fp32", "int8")
+EXPORT_HINT = "run `uv run python -m scripts.export_onnx`"
 
 
-def onnx_path(name: str, precision: str) -> Path:
-    return MODELS_DIR / name / f"onnx-{precision}" / "model.onnx"
+def onnx_path(name: str, version: str) -> Path:
+    return MODELS_DIR / name / version / "model.onnx"
 
 
-def session(name: str, precision: str) -> ort.InferenceSession:
-    path = onnx_path(name, precision)
+def manifest_source(name: str, version: str, current: str) -> str:
+    """Source weights the export came from; refuses an export made from other weights than the code loads now."""
+    path = onnx_path(name, version).parent / "manifest.json"
     if not path.exists():
-        raise FileNotFoundError(f"{path} not found: run `uv run python -m scripts.export_onnx` first")
+        raise FileNotFoundError(f"{path} not found: re-{EXPORT_HINT}")
+    source = json.loads(path.read_text(encoding="utf-8"))["source"]
+    if source != current:
+        raise RuntimeError(f"stale export: {source} != {current}; re-run scripts.export_onnx")
+    return source
+
+
+def session(name: str, version: str) -> ort.InferenceSession:
+    path = onnx_path(name, version)
+    if not path.exists():
+        raise FileNotFoundError(f"{path} not found: {EXPORT_HINT} first")
     opts = ort.SessionOptions()
     # Same knob as PyTorch so both backends get the same cores. Set explicitly: ORT's default is one
     # thread per physical core, and with an explicit count it does not pin threads to cores itself.
@@ -30,15 +44,23 @@ def session(name: str, precision: str) -> ort.InferenceSession:
     return ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
 
 
+def load_onnx(m, current: str) -> None:
+    """Manifest check first (no session is opened for a stale export), then the session and its thread count."""
+    m.version = f"{manifest_source(m.name, m.folder, current)}-{m.folder}"
+    m.session = session(m.name, m.folder)
+    m.threads = m.session.get_session_options().intra_op_num_threads
+
+
 class ResNet50Onnx(ResNet50):
     def __init__(self, precision: str = "fp32"):
         super().__init__()
-        self.precision = precision
-        self.version = f"{ResNet50.version}-onnx-{precision}"  # INT8 outputs differ, so cache keys must too
+        self.folder = f"onnx-{precision}"
+        self.version = f"{ResNet50.version}-{self.folder}"  # INT8 outputs differ, so cache keys must too
         self.session = None
+        self.threads = None
 
     def load(self) -> None:
-        self.session = session(self.name, self.precision)
+        load_onnx(self, ResNet50.version)
 
     def predict(self, batch: list[torch.Tensor]) -> torch.Tensor:
         return torch.from_numpy(self.session.run(None, {"input": torch.stack(batch).numpy()})[0])
@@ -47,14 +69,15 @@ class ResNet50Onnx(ResNet50):
 class DistilBertOnnx(DistilBert):
     def __init__(self, precision: str = "fp32"):
         super().__init__()
-        self.precision = precision
-        self.version = f"{MODEL_ID}-onnx-{precision}"
+        self.folder = f"onnx-{precision}"
+        self.version = f"{DistilBert.version}-{self.folder}"
         self.session = None
+        self.threads = None
 
     def load(self) -> None:
+        load_onnx(self, DistilBert.version)
         self.tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
         self.id2label = AutoConfig.from_pretrained(MODEL_ID).id2label
-        self.session = session(self.name, self.precision)
 
     def predict(self, batch: list[list[int]]) -> torch.Tensor:
         padded = self.tokenizer.pad({"input_ids": batch}, return_tensors="np")  # dynamic padding, as in DistilBert

@@ -80,10 +80,11 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
     cache_ttl_s = int(os.environ.get("FERRY_CACHE_TTL_S", "3600"))
     lock = threading.Lock()
     threads = 0
+    ort_threads = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal threads
+        nonlocal threads, ort_threads
         if models is None and backend == "torch":
             from app.models.distilbert import DistilBert
             from app.models.resnet import ResNet50
@@ -99,6 +100,8 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
         for m in app.state.models.values():
             m.load()
         threads = configure_torch_threads()
+        # ONNX models record their session's intra-op thread count; PyTorch models have none
+        ort_threads = next((m.threads for m in app.state.models.values() if getattr(m, "threads", None)), None)
         app.state.batchers = {}
         if mode == "batched":
             # FERRY_MAX_QUEUE_SIZE_<MODEL> (e.g. _RESNET50) overrides the shared bound for one model: a slow
@@ -123,7 +126,7 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
     @app.get("/health")
     def health(request: Request):
         body = {"status": "ok", "models": list(request.app.state.models), "backend": backend, "torch_threads": threads,
-                "serial": serial, "mode": mode, "cache": cache_on}
+                "ort_threads": ort_threads, "serial": serial, "mode": mode, "cache": cache_on}
         if mode == "batched":
             body |= {"max_batch_size": max_batch_size, "max_wait_ms": max_wait_ms,
                      "max_queue_size": max_queue_size, "queue_timeout_ms": queue_timeout_ms,

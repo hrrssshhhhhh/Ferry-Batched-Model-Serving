@@ -74,6 +74,19 @@ def test_onnx_backend_missing_file_says_how_to_export(monkeypatch, tmp_path):
         onnx_backend.ResNet50Onnx("int8").load()
 
 
+def test_onnx_backend_refuses_stale_export(monkeypatch, tmp_path):
+    import json
+
+    from app.models import onnx_backend
+
+    monkeypatch.setattr(onnx_backend, "MODELS_DIR", tmp_path)
+    folder = tmp_path / "resnet50" / "onnx-fp32"
+    folder.mkdir(parents=True)  # manifest only, no model.onnx: the check must fail before a session is opened
+    (folder / "manifest.json").write_text(json.dumps({"source": "OLD_WEIGHTS", "precision": "fp32", "opset": 18}))
+    with pytest.raises(RuntimeError, match="stale export: OLD_WEIGHTS != "):
+        onnx_backend.ResNet50Onnx("fp32").load()
+
+
 def test_onnx_versions_differ_from_torch():
     from app.models.onnx_backend import DistilBertOnnx, ResNet50Onnx
 
