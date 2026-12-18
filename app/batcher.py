@@ -23,6 +23,8 @@ class Batcher:
     first item, whichever comes first. One worker thread runs the model, so batches never overlap.
     At most `max_queue_size` requests wait; a request not dispatched within `queue_timeout_ms` of
     entering the queue fails with QueueTimeout. Once dispatched, a request always runs to completion.
+    Assigning `model` swaps models between batches: each batch reads it once when dispatched, so a running batch
+    finishes on the old model. Every version must preprocess identically (queued items were preprocessed by the old one).
     """
 
     def __init__(self, model: Model, max_batch_size: int, max_wait_ms: float,
@@ -61,9 +63,9 @@ class Batcher:
         between this call and submit, so submit's put_nowait stays the authoritative check."""
         return self._queue is not None and self._queue.full()
 
-    async def submit(self, item) -> tuple[dict, int]:
-        """Queue one already-preprocessed item; return `(result, batch_size)` where result is its
-        postprocessed dict and batch_size is how many items shared its model call.
+    async def submit(self, item) -> tuple[dict, int, Model]:
+        """Queue one already-preprocessed item; return `(result, batch_size, model)` where result is its
+        postprocessed dict, batch_size is how many items shared its model call and model is the one that ran it.
         Raises the item's own exception if it failed, QueueFull, QueueTimeout or BatcherStopped."""
         if self._stopped or self._queue is None:
             raise BatcherStopped("batcher is not running")
@@ -122,8 +124,9 @@ class Batcher:
             self._fail(batch)  # collected but never dispatched
             raise
 
-    def _run_batch(self, items: list) -> list[dict]:
-        results = self.model.postprocess(self.model.predict(items))
+    @staticmethod
+    def _run_batch(model: Model, items: list) -> list[dict]:
+        results = model.postprocess(model.predict(items))
         if len(results) != len(items):
             raise RuntimeError(f"model returned {len(results)} results for {len(items)} items")
         return results
@@ -132,9 +135,10 @@ class Batcher:
         """Never raises: every future in `live` ends up with a result or an exception."""
         loop = asyncio.get_running_loop()
         items = [e[0] for e in live]
+        model = self.model  # read once: a swap during this batch (predict, postprocess, retries) applies to the next one
         try:
-            results = await loop.run_in_executor(self._pool, self._run_batch, items)
-            outcomes = [(r, len(live)) for r in results]
+            results = await loop.run_in_executor(self._pool, self._run_batch, model, items)
+            outcomes = [(r, len(live), model) for r in results]
         except Exception as batch_error:
             if len(live) == 1:
                 outcomes = [batch_error]
@@ -142,7 +146,7 @@ class Batcher:
                 outcomes = []
                 for item in items:
                     try:
-                        outcomes.append(((await loop.run_in_executor(self._pool, self._run_batch, [item]))[0], 1))
+                        outcomes.append(((await loop.run_in_executor(self._pool, self._run_batch, model, [item]))[0], 1, model))
                     except Exception as e:
                         outcomes.append(e)
         for (_, fut, _, _), out in zip(live, outcomes):

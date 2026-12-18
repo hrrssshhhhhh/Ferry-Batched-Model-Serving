@@ -1,20 +1,26 @@
 import asyncio
+import hmac
 import json
+import logging
 import os
 import threading
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 from app.batcher import Batcher, BatcherStopped, QueueFull, QueueTimeout
 from app.cache import Cache
+from app.models import registry
 from app.models.base import Model, configure_torch_threads
+
+log = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # whole multipart body for file models
 MAX_TEXT_BODY_BYTES = 64 * 1024  # JSON body for text models; MAX_TEXT_CHARS needs at most ~12 KB even fully escaped
 MAX_TEXT_CHARS = 2000
+STARTUP_VERSIONS = {"torch": "torch", "onnx": "onnx-fp32", "onnx-int8": "onnx-int8"}  # FERRY_BACKEND -> registry version
 
 
 async def read_body(request: Request, limit: int) -> bytes:
@@ -63,7 +69,8 @@ async def read_input(model: str, request: Request):
     return m, body["text"]
 
 
-def create_app(models: dict[str, Model] | None = None) -> FastAPI:
+def create_app(models: dict[str, Model] | None = None, build=registry.build) -> FastAPI:
+    """`models` replaces the real models (tests); `build(name, version)` makes the unloaded model a swap activates."""
     mode = os.environ.get("FERRY_MODE", "batched")
     if mode not in ("naive", "batched"):
         raise ValueError(f"FERRY_MODE must be 'naive' or 'batched', got {mode!r}")
@@ -78,30 +85,22 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
     cache_on = os.environ.get("FERRY_CACHE") == "1"
     redis_url = os.environ.get("FERRY_REDIS_URL", "redis://127.0.0.1:6379/0")  # not localhost: on Windows it tries ::1 first and stalls ~2 s, past the 0.5 s timeout
     cache_ttl_s = int(os.environ.get("FERRY_CACHE_TTL_S", "3600"))
+    admin_token = os.environ.get("FERRY_ADMIN_TOKEN") or None
     lock = threading.Lock()
     threads = 0
-    ort_threads = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal threads, ort_threads
-        if models is None and backend == "torch":
-            from app.models.distilbert import DistilBert
-            from app.models.resnet import ResNet50
-
-            app.state.models = {m.name: m for m in (ResNet50(), DistilBert())}
-        elif models is None:
-            from app.models.onnx_backend import DistilBertOnnx, ResNet50Onnx
-
-            precision = "int8" if backend == "onnx-int8" else "fp32"
-            app.state.models = {m.name: m for m in (ResNet50Onnx(precision), DistilBertOnnx(precision))}
-        else:
-            app.state.models = models
+        nonlocal threads
+        if admin_token is None:
+            log.warning("FERRY_ADMIN_TOKEN not set: /admin/* is disabled (404)")
+        start_version = STARTUP_VERSIONS[backend]
+        app.state.models = models if models is not None else {n: build(n, start_version) for n in ("resnet50", "distilbert")}
+        app.state.active = {n: start_version for n in app.state.models}  # registry version id per model
         for m in app.state.models.values():
             m.load()
+        m = None  # this frame stays suspended until shutdown: keeping the startup model here would stop a swap freeing it
         threads = configure_torch_threads()
-        # ONNX models record their session's intra-op thread count; PyTorch models have none
-        ort_threads = next((m.threads for m in app.state.models.values() if getattr(m, "threads", None)), None)
         app.state.batchers = {}
         if mode == "batched":
             # FERRY_MAX_QUEUE_SIZE_<MODEL> (e.g. _RESNET50) overrides the shared bound for one model: a slow
@@ -125,8 +124,11 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
 
     @app.get("/health")
     def health(request: Request):
-        body = {"status": "ok", "models": list(request.app.state.models), "backend": backend, "torch_threads": threads,
-                "ort_threads": ort_threads, "serial": serial, "mode": mode, "cache": cache_on,
+        ms = request.app.state.models
+        # ONNX models record their session's intra-op thread count; PyTorch models have none. Read live: a swap changes it.
+        ort_threads = next((m.threads for m in ms.values() if getattr(m, "threads", None)), None)
+        body = {"status": "ok", "models": list(ms), "backend": backend, "versions": dict(request.app.state.active),
+                "torch_threads": threads, "ort_threads": ort_threads, "serial": serial, "mode": mode, "cache": cache_on,
                 "omp_wait_policy": os.environ.get("OMP_WAIT_POLICY")}
         if mode == "batched":
             body |= {"max_batch_size": max_batch_size, "max_wait_ms": max_wait_ms,
@@ -135,7 +137,7 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
         return body
 
     def respond(m, result, batch_size, start, cached):
-        return {"model": m.name, "result": result, "batch_size": batch_size,
+        return {"model": m.name, "version": m.version, "result": result, "batch_size": batch_size,
                 "latency_ms": (time.perf_counter() - start) * 1000, "cached": cached}
 
     def overloaded():
@@ -167,8 +169,8 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
             raise HTTPException(400, str(e)) from None
         if serial:
             with lock:
-                return m.postprocess(m.predict([item]))[0], 1
-        return m.postprocess(m.predict([item]))[0], 1
+                return m.postprocess(m.predict([item]))[0], 1, m
+        return m.postprocess(m.predict([item]))[0], 1, m
 
     async def infer_naive(m, raw):
         return await run_in_threadpool(infer_naive_sync, m, raw)
@@ -185,11 +187,60 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
             hit = await cache.get(key)
             if hit is not None:
                 return respond(m, hit, 0, start, True)  # batch_size 0: no model call ran
-        result, batch_size = await infer(m, raw)
+        # served: the model that ran it. In batched mode a swap while the request was queued makes it differ from m.
+        result, batch_size, served = await infer(m, raw)
         if cache is not None:
-            await cache.set(key, result)
-        return respond(m, result, batch_size, start, False)
+            await cache.set(key if served is m else cache.key(served, raw), result)
+        return respond(served, result, batch_size, start, False)
 
+    def require_admin(authorization: str | None = Header(None)):
+        if admin_token is None:
+            raise HTTPException(404, "Not Found")  # admin disabled: look like the routes do not exist
+        # Constant-time compare, so response timing does not reveal how much of a guessed token matched.
+        scheme, _, cred = (authorization or "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(cred.strip().encode(), admin_token.encode()):
+            raise HTTPException(401, "missing or wrong admin token", {"WWW-Authenticate": "Bearer"})
+
+    # The dependency sits on the router, so every /admin route gets it, including ones added later.
+    admin = APIRouter(prefix="/admin", dependencies=[Depends(require_admin)])
+    loading: set[str] = set()  # models with a swap loading right now; one swap at a time per model
+
+    @admin.get("/models")
+    def list_models():
+        return {n: {"active": app.state.active[n], "available": registry.versions(n)} for n in app.state.models}
+
+    @admin.post("/models/{name}/activate/{version}")
+    async def activate(name: str, version: str):
+        """Load `version` in a worker thread while the old one keeps serving, then switch. Answers once switched."""
+        if name not in app.state.models:
+            raise HTTPException(404, f"unknown model: {name}")
+        if version not in registry.versions(name):
+            raise HTTPException(404, f"unknown version of {name}: {version}")
+        if name in loading:
+            raise HTTPException(409, f"a swap of {name} is already loading")
+        previous = app.state.active[name]
+        if version != previous:
+            loading.add(name)
+            try:
+                new = build(name, version)
+                # Items already queued were preprocessed by the old object and will run on the new one.
+                if type(new).preprocess is not type(app.state.models[name]).preprocess:
+                    raise RuntimeError("versions of one model must share preprocess")
+                await asyncio.to_thread(new.load)
+            except Exception as e:
+                raise HTTPException(500, f"loading {name} {version} failed, {previous} still active: {e}") from None
+            finally:
+                loading.discard(name)
+            # No await from here to return: the switch is atomic on the event loop. The batcher reads its model once
+            # per batch, so a running batch finishes on the old object; once that batch and the requests holding it
+            # are done, nothing references the old model and it is freed.
+            app.state.models[name] = new
+            if name in app.state.batchers:
+                app.state.batchers[name].model = new
+            app.state.active[name] = version
+        return {"model": name, "previous": previous, "active": version}
+
+    app.include_router(admin, include_in_schema=admin_token is not None)  # disabled admin stays out of /docs too
     return app
 
 

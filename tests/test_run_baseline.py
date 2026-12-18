@@ -47,3 +47,26 @@ def test_other_cpu_cores_skips_server_idle_and_short_lived():
     before = {0: 0.0, 1: 10.0, 2: 5.0, 3: 1.0}  # 0 idle, 1 server, 3 exits (or is Locust)
     after = {0: 99.0, 1: 70.0, 2: 35.0, 4: 50.0}  # 4 started mid-window
     assert other_cpu_cores(before, after, {1}, 60.0) == 0.5
+
+
+HISTORY_HEADER = "Timestamp,User Count,Type,Name,Requests/s\n"
+
+
+def test_max_gap_s(tmp_path):
+    from scripts.run_baseline import max_gap_s
+
+    f = tmp_path / "x_stats_history.csv"
+    f.write_text(HISTORY_HEADER + "".join(f"{t},50,,Aggregated,140.0\n" for t in (100, 101, 102, 492, 493)))
+    assert max_gap_s(f) == 390  # the Modern Standby freeze
+    f.write_text(HISTORY_HEADER + "".join(f"{t},50,,Aggregated,140.0\n" for t in range(100, 160)))
+    assert max_gap_s(f) == 1
+    f.write_text(HISTORY_HEADER + "100,0,,Aggregated,0.0\n")
+    assert max_gap_s(f) == 0
+    f.write_text(HISTORY_HEADER)
+    assert max_gap_s(f) == 0
+
+
+def test_keep_awake_returns():
+    from scripts.run_baseline import keep_awake
+
+    assert keep_awake() is None

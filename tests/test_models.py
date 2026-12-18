@@ -67,32 +67,40 @@ def test_resnet_refuses_decompression_bomb():
 
 
 def test_onnx_backend_missing_file_says_how_to_export(monkeypatch, tmp_path):
-    from app.models import onnx_backend
+    from app.models import onnx_backend, registry
 
-    monkeypatch.setattr(onnx_backend, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(registry, "MODELS_DIR", tmp_path)
     with pytest.raises(FileNotFoundError, match="export_onnx"):
-        onnx_backend.ResNet50Onnx("int8").load()
+        onnx_backend.ResNet50Onnx("onnx-int8").load()
 
 
 def test_onnx_backend_refuses_stale_export(monkeypatch, tmp_path):
     import json
 
-    from app.models import onnx_backend
+    from app.models import onnx_backend, registry
 
-    monkeypatch.setattr(onnx_backend, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(registry, "MODELS_DIR", tmp_path)
     folder = tmp_path / "resnet50" / "onnx-fp32"
     folder.mkdir(parents=True)  # manifest only, no model.onnx: the check must fail before a session is opened
     (folder / "manifest.json").write_text(json.dumps({"source": "OLD_WEIGHTS", "precision": "fp32", "opset": 18}))
     with pytest.raises(RuntimeError, match="stale export: .*'OLD_WEIGHTS'.*export_onnx"):
-        onnx_backend.ResNet50Onnx("fp32").load()
+        onnx_backend.ResNet50Onnx("onnx-fp32").load()
 
 
 def test_onnx_versions_differ_from_torch():
     from app.models.onnx_backend import DistilBertOnnx, ResNet50Onnx
 
     # version is part of the cache key: an INT8 answer must never be served for a PyTorch request
-    assert len({ResNet50.version, ResNet50Onnx("fp32").version, ResNet50Onnx("int8").version}) == 3
-    assert len({DistilBert.version, DistilBertOnnx("fp32").version, DistilBertOnnx("int8").version}) == 3
+    assert len({ResNet50.version, ResNet50Onnx("onnx-fp32").version, ResNet50Onnx("onnx-int8").version}) == 3
+    assert len({DistilBert.version, DistilBertOnnx("onnx-fp32").version, DistilBertOnnx("onnx-int8").version}) == 3
+
+
+def test_onnx_versions_share_pre_and_postprocess():
+    from app.models.onnx_backend import DistilBertOnnx, ResNet50Onnx
+
+    # Queued items are preprocessed by the old version and run on the new one after a swap (activate in app/main.py)
+    assert ResNet50Onnx.preprocess is ResNet50.preprocess and ResNet50Onnx.postprocess is ResNet50.postprocess
+    assert DistilBertOnnx.preprocess is DistilBert.preprocess and DistilBertOnnx.postprocess is DistilBert.postprocess
 
 
 def test_importing_app_sets_passive_omp_wait_policy():

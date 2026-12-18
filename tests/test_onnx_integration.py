@@ -36,12 +36,12 @@ def loaded(m):
 
 @pytest.fixture(scope="module")
 def resnets():
-    return loaded(ResNet50()), loaded(ResNet50Onnx("fp32")), loaded(ResNet50Onnx("int8"))
+    return loaded(ResNet50()), loaded(ResNet50Onnx("onnx-fp32")), loaded(ResNet50Onnx("onnx-int8"))
 
 
 @pytest.fixture(scope="module")
 def berts():
-    return loaded(DistilBert()), loaded(DistilBertOnnx("fp32")), loaded(DistilBertOnnx("int8"))
+    return loaded(DistilBert()), loaded(DistilBertOnnx("onnx-fp32")), loaded(DistilBertOnnx("onnx-int8"))
 
 
 @pytest.mark.parametrize("n", [1, 5])  # batch dim is dynamic: exported with batch 2

@@ -415,7 +415,7 @@ What it shows:
 
 ## Part 6 · Phase 4 (chunk A): ONNX Runtime and INT8
 
-Phase 4 asks whether a faster inference engine and 8-bit weights make the same server faster, and what they cost in accuracy. Code: `app/models/onnx_backend.py`, `scripts/export_onnx.py`, `scripts/check_accuracy.py`, `scripts/run_onnx.py`. Live model swap (the model registry) is the second half of Phase 4 and is not done yet.
+Phase 4 asks whether a faster inference engine and 8-bit weights make the same server faster, and what they cost in accuracy. Code: `app/models/onnx_backend.py`, `scripts/export_onnx.py`, `scripts/check_accuracy.py`, `scripts/run_onnx.py`. Live model swap (the model registry) is the second half of Phase 4: see Part 6b below.
 
 **In simple words:** Same restaurant, same waiters, same line rules. I only changed the kitchen: first a faster stove (ONNX Runtime), then smaller, rougher ingredients (INT8). Then I checked whether the food still tastes right and whether it comes out faster.
 
@@ -484,6 +484,56 @@ Each exported file sits in `models/<name>/<version>/` (`onnx-fp32`, `onnx-int8`)
 When a thread pool finishes a batch, its threads do not sleep right away: by default they spin (busy-loop on the CPU) for a while, so the next batch can start a few microseconds sooner. ONNX Runtime controls this with the session option `session.intra_op.allow_spinning` (default on), PyTorch's OpenMP pool with the environment variable `OMP_WAIT_POLICY` (`PASSIVE` = sleep when idle), which the OpenMP runtime reads once when torch loads it, so it must be set before the first `import torch`. In the batched server the inference threads share the same 10 cores with the threads that decode uploaded images (`asyncio.to_thread`). Spinning inference threads kept all 10 cores busy between batches, so the decode threads waited for a core, batches arrived late and small, and the server showed 100% CPU while doing little. Diagnostic runs (not the final benchmark table, which comes later; ResNet-50, batched, server on 10 cores, 50 Locust users, 60 s, 3-4 runs each): ONNX Runtime INT8 went from ~13.5 req/s with p50 3.4 s (and one run at 33.9 req/s, so unstable) to 100-110 req/s with p50 ~470 ms and stable runs once spinning was off; PyTorch went from 17-22 to 26-28 req/s with `OMP_WAIT_POLICY=PASSIVE`. Both are now off by default: `app/models/onnx_backend.py` sets `allow_spinning=0`, and `app/__init__.py` sets `OMP_WAIT_POLICY=PASSIVE` with `setdefault`, so an explicit value in the environment still wins; `/health` reports it as `omp_wait_policy`. The Phase 2 batched PyTorch numbers in `results/README.md` were measured with spinning on, so they understate batched PyTorch. The same runs showed that background Windows processes (Defender, WMI providers) used about one core during a run, so `scripts/run_onnx.py` now records that as `other_cpu_cores` and warns above 1.0. The lesson: 100% CPU is not 100% useful work; check throughput, not utilisation.
 
 **In simple words:** Between orders, the cooks paced in place next to the burners instead of stepping aside, so the prep cooks who unwrap the ingredients could not get to a burner. The kitchen looked flat out but served few dishes. Telling the cooks to step aside when idle made the same kitchen serve several times more.
+
+### The machine went to sleep mid-benchmark
+
+One unattended `run_onnx.py` run reported 12 req/s with a 340 ms median at 50 closed-loop users. Those two numbers cannot both be true: 50 users each waiting ~0.34 s per request would make about 140 req/s. Locust's per-second stats history (`*_stats_history.csv`) had no rows from t=35 s to t=425 s, and one request took 390 s. The Windows System log showed Kernel-Power 506 ("entering Modern Standby") and 507 ("exiting") at exactly those times: the laptop's power plan sleeps after 10 minutes without user input, even on AC, and that froze the whole machine, server and Locust included. An earlier "stalled" benchmark was most likely the same. The fix: `preflight()` now calls `keep_awake()`, which asks Windows (`SetThreadExecutionState`) not to sleep while the script runs, with no admin rights and no permanent settings change; and `max_gap_s` reads the largest gap in the stats history, so a run with a gap over 3 s is discarded and repeated (`run_onnx.py`) or fails (`run_swap.py`). The lesson: a number that contradicts another number from the same run is a measurement bug, not a result.
+
+**In simple words:** The stopwatch said the kitchen served very few dishes, yet each dish was quick. That cannot both be true, and it turned out the whole building had dozed off for six minutes in the middle of the timing. Now the building is told to stay awake, and any timing with a hole in it is thrown away and done again.
+
+---
+
+## Part 6b · Phase 4 (chunk B): model registry and live swap
+
+Change which version of a model serves traffic while the server is under load, without failing a single request. Code: `app/models/registry.py`, the `/admin` routes in `app/main.py`, `app/batcher.py`, `scripts/run_swap.py`. The swap load test has not been run yet, so there are no numbers here.
+
+**In simple words:** Changing the stove in the middle of dinner service without any customer noticing.
+
+### A model registry from folders (`app/models/registry.py`)
+
+A model's versions are `torch` (the built-in PyTorch weights, always there) plus every folder `models/<name>/<version>/` that holds a `manifest.json`, which is exactly what the export script writes. `build(name, version)` returns a new, unloaded model object of the right class: `ResNet50`/`DistilBert` for `torch`, `ResNet50Onnx`/`DistilBertOnnx` with the folder name otherwise. Startup uses the same function: `FERRY_BACKEND=onnx` simply means "start on `onnx-fp32`". The registry id (`onnx-int8`) and the model's `version` string (`IMAGENET1K_V2-onnx-int8`, source weights plus folder) are different things: the id picks the folder, the string goes into the cache key and the response.
+
+**In simple words:** The menu board is the shelf of written recipes: if a recipe has its label, it is on the menu. The original cookbook is always on the menu.
+
+### Hot swap between batches, never mid-batch
+
+`POST /admin/models/{name}/activate/{version}` builds the new model and runs its `load()` in a worker thread (`asyncio.to_thread`), so the event loop keeps taking requests and the old model keeps serving while the new weights load. Then, on the event loop and with no `await` in between, it points `app.state.models[name]` and the batcher's `model` at the new object. Nothing stops or drains: requests that arrive afterwards go to the new model, the batch already running finishes on the old one. Mid-batch is ruled out because a batch is one `predict` call plus one `postprocess` call on one object; mixing two objects would postprocess one version's outputs with the other's code (other labels, other output shapes). One swap per model at a time (a second gets 409), and a failed load (missing file, stale export) answers 500 and leaves the old version active.
+
+**In simple words:** The new stove is set up next to the old one while the old one keeps cooking. When it is hot, the next order goes on the new stove. The dish already on the old stove finishes there; nothing is moved between stoves halfway through.
+
+### Read the model reference once per batch
+
+The batcher used to call `self.model.predict(...)` and then `self.model.postprocess(...)`. With swaps, `self.model` can change between those two lines (the swap runs on the event loop while the batch runs in the inference thread), so one batch could mix two versions. Now `_execute` copies `model = self.model` once when it dispatches a batch and passes that object to `predict`, `postprocess` and any one-by-one retries, and returns it with each result. `predict()` uses the returned model for the response's `"version"` and for the cache key: a request that looked up the cache under the old version, then waited in the queue during a swap, is stored under the version that actually ran it. Items in the queue were preprocessed by the old object and run on the new one, which is only correct if every version of a model preprocesses identically. They do (the ONNX classes inherit `preprocess`), and the swap refuses a model class whose `preprocess` differs.
+
+**In simple words:** The cook looks at which stove to use once per tray, not once per step, so a tray is never started on one stove and finished on another. The receipt says which stove cooked it.
+
+### Freeing the old model
+
+Python frees an object when the last reference to it disappears. After a swap, the old model is referenced only by the batch still running on it and by the requests that were holding it; when they finish it is freed (the ORT session or the torch module with it). A test holds a `weakref` to the old model and checks it is dead after a swap and a `gc.collect()`. That test found a real leak: the startup code loaded models in a `for m in ...` loop inside the lifespan function, which stays suspended at its `yield` for the server's whole life, so its local `m` kept the last startup model alive forever. The loop variable is now cleared after loading.
+
+**In simple words:** The old stove is carried out once the last dish on it is served. A test checks it really leaves the kitchen; the first time, it didn't, because the opening-shift checklist still had a finger on it.
+
+### Where the free happens, and why one process
+
+The last reference to the old model usually goes when its last in-flight response finishes, which happens on the event loop thread. So the ORT session's (or torch module's) destructor runs there: a millisecond-scale pause of the loop, not a failure. The swap state (which version is active, the loaded model objects) lives in one process's memory, so the server must run as a single Uvicorn worker: with several workers, a swap call reaches only one of them and the others keep the old version. That matters for the Docker image in Phase 5, which must also take `FERRY_ADMIN_TOKEN` at run time (`docker run -e ...`), never baked into the image, where anyone who can pull it can read it.
+
+**In simple words:** The old stove is carried out by the waiter who serves its last dish, which holds him up for a moment. And there is only one kitchen: with two, a swap would change the stove in just one of them. The key to the stove room is handed over at opening time, never painted on the door.
+
+### Admin auth: a secret token, constant-time compare, off by default
+
+Every `/admin/*` route sits on one `APIRouter` whose dependency checks the token, so a future admin route cannot forget it. The token comes from `FERRY_ADMIN_TOKEN` and must arrive as `Authorization: Bearer <token>`, otherwise 401. The comparison uses `hmac.compare_digest`, which takes the same time however many leading characters match; a plain `==` stops at the first differing character, and over many requests that timing difference can reveal the token one character at a time. Without the variable, admin is disabled and every `/admin/*` route answers 404 (logged once at startup): a forgotten setting then fails closed instead of exposing an unprotected model switch. The token is never logged, and the swap test generates a fresh random one each run.
+
+**In simple words:** Only someone with the key can change the stove. The lock takes the same time to say no to any wrong key, so nobody can guess the key from how long it takes. And if no key was ever cut, the door to the stove room just isn't there.
 
 ---
 

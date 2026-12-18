@@ -68,7 +68,7 @@ def test_batch_never_exceeds_max_and_batches_form():
     assert max(m.batch_sizes) <= 8
     assert max(m.batch_sizes) > 1
     assert sum(m.batch_sizes) == 25
-    assert all(1 <= size <= 8 for _, size in out)
+    assert all(1 <= size <= 8 for _, size, _ in out)
 
 
 def test_results_route_to_the_right_caller():
@@ -76,7 +76,7 @@ def test_results_route_to_the_right_caller():
         return await asyncio.gather(*(b.submit(i) for i in range(30)))
 
     out = run(with_batcher(EchoModel(delay=0.01), 8, 20, body))
-    assert [r for r, _ in out] == [{"value": i} for i in range(30)]
+    assert [r for r, _, _ in out] == [{"value": i} for i in range(30)]
 
 
 def test_lone_request_returns_within_max_wait():
@@ -85,7 +85,7 @@ def test_lone_request_returns_within_max_wait():
         result = await b.submit(7)
         return result, time.perf_counter() - start
 
-    (result, size), elapsed = run(with_batcher(EchoModel(), 8, 100, body))
+    (result, size, _), elapsed = run(with_batcher(EchoModel(), 8, 100, body))
     assert result == {"value": 7} and size == 1
     assert 0.05 <= elapsed < 1.0  # waited for the window, then ran
 
@@ -133,7 +133,7 @@ def test_cancelled_caller_is_skipped():
         result = await b.submit(2)
         return result
 
-    result, _ = run(with_batcher(m, 8, 50, body))
+    result, _, _ = run(with_batcher(m, 8, 50, body))
     assert result == {"value": 2}
     assert m.batch_sizes == [1]  # the cancelled item was never run
 
@@ -181,7 +181,7 @@ def test_cancelled_while_batch_runs_does_not_break_loop():
         doomed.cancel()
         return await b.submit(2)
 
-    result, _ = run(with_batcher(EchoModel(delay=0.2), 8, 0, body))
+    result, _, _ = run(with_batcher(EchoModel(delay=0.2), 8, 0, body))
     assert result == {"value": 2}
 
 

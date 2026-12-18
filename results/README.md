@@ -2,6 +2,8 @@
 
 Machine: Intel Core i5-13450HX (16 logical cores), 15.7 GB RAM, Windows 11, CPU-only PyTorch, laptop on AC power, Balanced plan. Server pinned to logical cores 0-9, Locust to 10-11, nothing on 12-15 (background apps keep those busy). A 10 s preflight aborts a run if the laptop is on battery or the benchmark cores are over 15% busy. Closed-loop load (`wait_time = 0`), 30 s warm-up run discarded, then 60 s measured, 1/10/50/100 users, varied inputs (50 JPEGs, 200 sentences). Runner commit f5ffac9. The main table is one run per point, and a later check showed the machine state drifted between sessions by up to 50%, so read the repeats section below before the table.
 
+The benchmark scripts keep the machine awake while they run (`keep_awake()` in `scripts/run_baseline.py`), and a run with a gap over 3 s in Locust's per-second stats history means the machine froze: `run_onnx.py` discards and repeats it (`max_gap_s` column), `run_swap.py` exits non-zero. Runs before this check did not have it (see docs/LEARNING.md, "The machine went to sleep mid-benchmark").
+
 Lines compared (req/s / p95 in seconds):
 
 | model | users | untuned naive (10 torch threads) | tuned naive (1 thread, `baseline_threads1.csv`) | batched (batch 8, wait 5 ms, 10 threads, `batched.csv`) |
