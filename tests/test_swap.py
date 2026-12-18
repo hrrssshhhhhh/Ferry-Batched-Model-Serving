@@ -42,14 +42,14 @@ def build(name, version):
 
 @pytest.fixture(autouse=True)
 def env(monkeypatch, tmp_path):
-    from app.models import onnx_backend
+    from app.models import registry
 
     monkeypatch.setenv("FERRY_ADMIN_TOKEN", TOKEN)
     monkeypatch.setenv("FERRY_MODE", "batched")
     monkeypatch.setenv("FERRY_MAX_WAIT_MS", "0")
     monkeypatch.delenv("FERRY_BACKEND", raising=False)
     monkeypatch.delenv("FERRY_CACHE", raising=False)
-    monkeypatch.setattr(onnx_backend, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(registry, "MODELS_DIR", tmp_path)
     for v in ("v2", "broken"):
         (tmp_path / "dummy" / v).mkdir(parents=True)
         (tmp_path / "dummy" / v / "manifest.json").write_text("{}")
@@ -83,6 +83,22 @@ def test_admin_needs_the_right_token(headers):
         assert c.get("/admin/models", headers=headers).status_code == 401
         assert c.post("/admin/models/dummy/activate/v2", headers=headers).status_code == 401
         assert c.get("/admin/models", headers=AUTH).status_code == 200
+
+
+def test_admin_scheme_is_case_insensitive():
+    c, _ = client()
+    with c:
+        assert c.get("/admin/models", headers={"Authorization": f"bearer {TOKEN}"}).status_code == 200
+
+
+@pytest.mark.parametrize("token", [None, TOKEN])
+def test_admin_routes_in_openapi_only_when_enabled(monkeypatch, token):
+    if token is None:
+        monkeypatch.delenv("FERRY_ADMIN_TOKEN")
+    c, _ = client()
+    with c:
+        paths = c.get("/openapi.json").json()["paths"]
+    assert any(p.startswith("/admin") for p in paths) == (token is not None)
 
 
 def test_lists_versions_from_registry():

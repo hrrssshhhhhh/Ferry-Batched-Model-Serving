@@ -197,7 +197,8 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
         if admin_token is None:
             raise HTTPException(404, "Not Found")  # admin disabled: look like the routes do not exist
         # Constant-time compare, so response timing does not reveal how much of a guessed token matched.
-        if authorization is None or not hmac.compare_digest(authorization.encode(), f"Bearer {admin_token}".encode()):
+        scheme, _, cred = (authorization or "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(cred.strip().encode(), admin_token.encode()):
             raise HTTPException(401, "missing or wrong admin token", {"WWW-Authenticate": "Bearer"})
 
     # The dependency sits on the router, so every /admin route gets it, including ones added later.
@@ -239,7 +240,7 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
             app.state.active[name] = version
         return {"model": name, "previous": previous, "active": version}
 
-    app.include_router(admin)
+    app.include_router(admin, include_in_schema=admin_token is not None)  # disabled admin stays out of /docs too
     return app
 
 

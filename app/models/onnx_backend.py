@@ -9,15 +9,15 @@ import onnxruntime as ort
 import torch
 from transformers import AutoConfig, AutoTokenizer
 
+from app.models import registry
 from app.models.distilbert import MODEL_ID, DistilBert
 from app.models.resnet import ResNet50
 
-MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 EXPORT_HINT = "run `uv run python -m scripts.export_onnx`"
 
 
 def onnx_path(name: str, version: str) -> Path:
-    return MODELS_DIR / name / version / "model.onnx"
+    return registry.MODELS_DIR / name / version / "model.onnx"  # attribute lookup, so tests can patch registry.MODELS_DIR
 
 
 def manifest_source(name: str, version: str, current: str) -> str:

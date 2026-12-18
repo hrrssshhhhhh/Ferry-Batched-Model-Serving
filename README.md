@@ -68,9 +68,9 @@ Status codes from `/predict/{model}`:
 | 503 | Server shutting down, or Uvicorn's `--limit-concurrency` reached |
 | 504 | Waited longer than `FERRY_QUEUE_TIMEOUT_MS` in the queue |
 
-Model versions and live swap (admin API). A model's versions are `torch` (the built-in PyTorch weights) plus every folder `models/<name>/<version>/` with a `manifest.json` (`onnx-fp32`, `onnx-int8` from `scripts.export_onnx`). The server starts on the version `FERRY_BACKEND` names; `/health` shows the active one per model under `"versions"`, and every prediction carries the `"version"` string of the model that ran it (also part of the cache key).
+Model versions and live swap (admin API). A model's versions are `torch` (the built-in PyTorch weights) plus every folder `models/<name>/<version>/` with a `manifest.json` (`onnx-fp32`, `onnx-int8` from `scripts.export_onnx`). The server starts on the version `FERRY_BACKEND` names; `/health` shows the active one per model under `"versions"`, which is authoritative after a swap (`"backend"` stays the `FERRY_BACKEND` startup value), and every prediction carries the `"version"` string of the model that ran it (also part of the cache key).
 
-- `FERRY_ADMIN_TOKEN` (not set by default; never commit a real value): secret for every `/admin/*` route, sent as `Authorization: Bearer <token>`. Unset, every `/admin/*` route answers 404 (admin disabled, logged at startup); a missing or wrong token gets 401.
+- `FERRY_ADMIN_TOKEN` (not set by default; never commit a real value): secret for every `/admin/*` route, sent as `Authorization: Bearer <token>` (scheme case-insensitive). The token must be ASCII (`secrets.token_urlsafe` is). Unset, every `/admin/*` route answers 404 and is left out of `/docs` (admin disabled, logged at startup); a missing or wrong token gets 401. Swap state lives in the process: run a single Uvicorn worker, and pass the token at run time (never bake it into an image).
 - `GET /admin/models`: per model, the active version and the available ones.
 - `POST /admin/models/{name}/activate/{version}`: loads the version in a background thread while the old one keeps serving, then switches between batches (a running batch finishes on the old version; the old model is freed once nothing uses it). Answers 200 `{"model", "previous", "active"}` once switched (activating the active version is a no-op), 404 for an unknown model or version, 409 while another swap of that model is loading, 500 if loading fails (the old version stays active).
 
@@ -80,6 +80,6 @@ curl -H "Authorization: Bearer $FERRY_ADMIN_TOKEN" localhost:8000/admin/models
 curl -X POST -H "Authorization: Bearer $FERRY_ADMIN_TOKEN" localhost:8000/admin/models/resnet50/activate/onnx-int8
 ```
 
-Swap load test: `uv run python -m scripts.run_swap` swaps ResNet-50 through torch, onnx-fp32 and onnx-int8 every 15 s during a 90 s, 50-user Locust run and writes `results/swap.csv`; it exits non-zero if any request or swap failed.
+Swap load test: `uv run python -m scripts.run_swap --control` first (same load, no swaps: `results/swap_control.csv`), then `uv run python -m scripts.run_swap`, which swaps ResNet-50 through torch, onnx-fp32 and onnx-int8 every 15 s during a 90 s, 30-user Locust run against the shipped queue limits (64, 2 s timeout) and writes `results/swap.csv`. Both must show 0 failed requests; each exits non-zero if any request failed, Locust made no requests, or a swap was not 200.
 
 Overload load test: `ResnetOpenUser` / `DistilbertOpenUser` in `loadtest/locustfile.py` send one request per user every 5 s regardless of server speed (open loop; arrival rate = users / 5). Every non-200 answer is reported under its own name `"<path> [<status>]"` (`[0]` = connection error), so the plain `"<path>"` row holds only 200s. 429s are not failures, so Locust's failure count is every other non-200 plus connection errors.

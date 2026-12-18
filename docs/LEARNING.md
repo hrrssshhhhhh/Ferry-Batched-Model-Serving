@@ -517,6 +517,12 @@ Python frees an object when the last reference to it disappears. After a swap, t
 
 **In simple words:** The old stove is carried out once the last dish on it is served. A test checks it really leaves the kitchen; the first time, it didn't, because the opening-shift checklist still had a finger on it.
 
+### Where the free happens, and why one process
+
+The last reference to the old model usually goes when its last in-flight response finishes, which happens on the event loop thread. So the ORT session's (or torch module's) destructor runs there: a millisecond-scale pause of the loop, not a failure. The swap state (which version is active, the loaded model objects) lives in one process's memory, so the server must run as a single Uvicorn worker: with several workers, a swap call reaches only one of them and the others keep the old version. That matters for the Docker image in Phase 5, which must also take `FERRY_ADMIN_TOKEN` at run time (`docker run -e ...`), never baked into the image, where anyone who can pull it can read it.
+
+**In simple words:** The old stove is carried out by the waiter who serves its last dish, which holds him up for a moment. And there is only one kitchen: with two, a swap would change the stove in just one of them. The key to the stove room is handed over at opening time, never painted on the door.
+
 ### Admin auth: a secret token, constant-time compare, off by default
 
 Every `/admin/*` route sits on one `APIRouter` whose dependency checks the token, so a future admin route cannot forget it. The token comes from `FERRY_ADMIN_TOKEN` and must arrive as `Authorization: Bearer <token>`, otherwise 401. The comparison uses `hmac.compare_digest`, which takes the same time however many leading characters match; a plain `==` stops at the first differing character, and over many requests that timing difference can reveal the token one character at a time. Without the variable, admin is disabled and every `/admin/*` route answers 404 (logged once at startup): a forgotten setting then fails closed instead of exposing an unprotected model switch. The token is never logged, and the swap test generates a fresh random one each run.
