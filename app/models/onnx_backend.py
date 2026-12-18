@@ -32,16 +32,23 @@ def manifest_source(name: str, version: str, current: str) -> str:
     return source
 
 
-def session(name: str, version: str) -> ort.InferenceSession:
-    path = onnx_path(name, version)
-    if not path.exists():
-        raise FileNotFoundError(f"{path} not found: {EXPORT_HINT} first")
+def session_options() -> ort.SessionOptions:
     opts = ort.SessionOptions()
     # Same knob as PyTorch so both backends get the same cores. Set explicitly: ORT's default is one
     # thread per physical core, and with an explicit count it does not pin threads to cores itself.
     opts.intra_op_num_threads = int(os.environ.get("FERRY_TORCH_THREADS") or torch.get_num_threads())
     opts.inter_op_num_threads = 1  # sequential graph execution; one batch at a time per model anyway
-    return ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+    # Idle intra-op threads spin-wait by default and starved the image-decode threads on the same cores
+    # (ResNet-50 INT8, 50 users: ~13.5 req/s at 100% CPU with spinning, 100-110 req/s without).
+    opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    return opts
+
+
+def session(name: str, version: str) -> ort.InferenceSession:
+    path = onnx_path(name, version)
+    if not path.exists():
+        raise FileNotFoundError(f"{path} not found: {EXPORT_HINT} first")
+    return ort.InferenceSession(str(path), session_options(), providers=["CPUExecutionProvider"])
 
 
 def load_onnx(m, current: str) -> None:

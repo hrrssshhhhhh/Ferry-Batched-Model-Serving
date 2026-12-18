@@ -31,7 +31,7 @@ curl localhost:8000/health
 
 Set `FERRY_SERIAL=1` (naive mode) to run one model call at a time, and `FERRY_TORCH_THREADS=N` to fix PyTorch's thread count.
 
-Backend (`FERRY_BACKEND`, default `torch`): `onnx` serves both models with ONNX Runtime fp32, `onnx-int8` with INT8 (ResNet-50 static, DistilBERT dynamic). `FERRY_TORCH_THREADS` also sets ONNX Runtime's `intra_op_num_threads`, so both backends use the same cores (`/health` shows it as `ort_threads`). Each export has a `manifest.json` naming the weights it came from; the server refuses an export made from other weights than it loads now. The ONNX files are not in git; build them once (about 330 MB of downloads, ~1 GB on disk under `data/` and `models/`):
+Backend (`FERRY_BACKEND`, default `torch`): `onnx` serves both models with ONNX Runtime fp32, `onnx-int8` with INT8 (ResNet-50 static, DistilBERT dynamic). `FERRY_TORCH_THREADS` also sets ONNX Runtime's `intra_op_num_threads`, so both backends use the same cores (`/health` shows it as `ort_threads`). Both thread pools run with spin-waiting off (ONNX Runtime `session.intra_op.allow_spinning=0`, PyTorch `OMP_WAIT_POLICY=PASSIVE` set in `app/__init__.py` unless already set): idle spinning threads starved the image-decode threads on the same cores (see docs/LEARNING.md). Each export has a `manifest.json` naming the weights it came from; the server refuses an export made from other weights than it loads now. The ONNX files are not in git; build them once (about 330 MB of downloads, ~1 GB on disk under `data/` and `models/`):
 
 ```bash
 uv run python -m scripts.fetch_eval_data   # Imagenette val + 100 calibration images, SST-2 validation -> data/

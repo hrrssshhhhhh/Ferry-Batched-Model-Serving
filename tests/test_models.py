@@ -93,3 +93,19 @@ def test_onnx_versions_differ_from_torch():
     # version is part of the cache key: an INT8 answer must never be served for a PyTorch request
     assert len({ResNet50.version, ResNet50Onnx("fp32").version, ResNet50Onnx("int8").version}) == 3
     assert len({DistilBert.version, DistilBertOnnx("fp32").version, DistilBertOnnx("int8").version}) == 3
+
+
+def test_importing_app_sets_passive_omp_wait_policy():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    env = {k: v for k, v in os.environ.items() if k != "OMP_WAIT_POLICY"}  # fresh process: this one already imported app
+    out = subprocess.run([sys.executable, "-c", "import os, app; print(os.environ['OMP_WAIT_POLICY'])"],
+                         env=env, cwd=Path(__file__).parents[1], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "PASSIVE"
+
+
+def test_onnx_session_does_not_spin():
+    from app.models.onnx_backend import session_options
+    assert session_options().get_session_config_entry("session.intra_op.allow_spinning") == "0"

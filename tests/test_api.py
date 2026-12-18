@@ -1,4 +1,5 @@
 import asyncio
+import os
 import threading
 import time
 
@@ -31,6 +32,7 @@ def test_health():
     assert body["torch_threads"] >= 1
     assert body["ort_threads"] is None  # PyTorch-style models: no ONNX Runtime session
     assert body["serial"] is False
+    assert body["omp_wait_policy"] == os.environ["OMP_WAIT_POLICY"]  # PASSIVE unless preset; see test_models.py
 
 
 def test_predict_text():

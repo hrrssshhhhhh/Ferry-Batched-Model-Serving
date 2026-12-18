@@ -7,6 +7,10 @@ Both: cache off, Phase 1-2 queue settings from start_server. FERRY_TORCH_THREADS
 intra_op_num_threads. Backends alternate within each repeat, starting from a different backend each repeat; each run
 starts a fresh server, warms up 30 s (discarded), measures 60 s. Rows record the ORT version and the first 12 hex of
 the model file's sha256 ("" for torch).
+Both backends run with thread spin-waiting off (OMP_WAIT_POLICY=PASSIVE from app/__init__.py, ORT allow_spinning=0;
+see docs/LEARNING.md); the omp_wait_policy column records what the server reported.
+other_cpu_cores: CPU used during the measured window by processes other than the server tree and Locust (Defender,
+WMI providers, ...), in cores = CPU-seconds / wall seconds. Above 1.0 prints a warning: that run had a noisy machine.
 
 Needs models/ from scripts.export_onnx.
 Usage: uv run python -m scripts.run_onnx [--mode batched|naive] [--models resnet50,distilbert] [--users 50]
@@ -17,6 +21,7 @@ import csv
 import hashlib
 import os
 import sys
+import time
 
 import onnxruntime
 import psutil
@@ -29,13 +34,32 @@ BACKENDS = ("torch", "onnx", "onnx-int8")
 FOLDERS = {"onnx": "onnx-fp32", "onnx-int8": "onnx-int8"}  # FERRY_BACKEND -> models/<name>/<folder>
 FIELDS = ["model", "backend", "mode", "run", "users", "req_per_s", "p50_ms", "p95_ms", "p99_ms", "failures", "threads",
           "server_cores", "locust_cores", "cpu_model", "logical_cores", "ram_gb", "commit", "power_plugged",
-          "max_batch_size", "max_wait_ms", "ort_version", "onnx_sha"]
+          "max_batch_size", "max_wait_ms", "ort_version", "onnx_sha", "omp_wait_policy", "other_cpu_cores"]
 
 
 def onnx_sha(model: str, backend: str) -> str:
     if backend == "torch":
         return ""
     return hashlib.sha256(onnx_path(model, FOLDERS[backend]).read_bytes()).hexdigest()[:12]
+
+
+def cpu_seconds() -> dict[int, float]:
+    """user+system CPU-seconds per pid; processes that vanish or refuse access are skipped."""
+    out = {}
+    for p in psutil.process_iter():
+        try:
+            t = p.cpu_times()
+            out[p.pid] = t.user + t.system
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return out
+
+
+def other_cpu_cores(before: dict[int, float], after: dict[int, float], server_pids: set[int], wall_s: float) -> float:
+    """Only pids alive at both snapshots count, which drops Locust (started and finished in between); the
+    System Idle Process (pid 0) is not work. Pid reuse inside one window is ignored."""
+    return sum(max(after[p] - before[p], 0.0) for p in before.keys() & after.keys()
+               if p not in server_pids and p != 0) / wall_s
 
 
 def main():
@@ -63,13 +87,19 @@ def main():
                     assert health["backend"] == backend and health["mode"] == mode and health["cache"] is False, health
                     tag = f"onnx_{mode}_{model}_{backend}_{run}"
                     locust(MODELS[model], users, WARMUP_S, RAW / f"warmup_{tag}", locust_cores)
+                    server_pids = {server.pid} | {p.pid for p in psutil.Process(server.pid).children(recursive=True)}
+                    before, t0 = cpu_seconds(), time.perf_counter()
                     locust(MODELS[model], users, MEASURE_S, RAW / tag, locust_cores)
+                    other = other_cpu_cores(before, cpu_seconds(), server_pids, time.perf_counter() - t0)
+                    if other > 1.0:
+                        print(f"WARNING: other processes used {other:.2f} cores during {tag}", flush=True)
                     rows.append({"model": model, "backend": backend, "mode": mode, "run": run, "users": users,
                                  **parse_stats(RAW / f"{tag}_stats.csv"), "threads": health["torch_threads"],
                                  "server_cores": server_cores, "locust_cores": locust_cores, **machine(),
                                  "power_plugged": plugged, "max_batch_size": health.get("max_batch_size", ""),
                                  "max_wait_ms": health.get("max_wait_ms", ""), "ort_version": onnxruntime.__version__,
-                                 "onnx_sha": onnx_sha(model, backend)})
+                                 "onnx_sha": onnx_sha(model, backend),
+                                 "omp_wait_policy": health.get("omp_wait_policy"), "other_cpu_cores": round(other, 2)})
                     print(rows[-1], flush=True)
                 finally:
                     psutil.Process().cpu_affinity(list(range(n)))

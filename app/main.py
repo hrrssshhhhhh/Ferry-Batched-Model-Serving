@@ -126,7 +126,8 @@ def create_app(models: dict[str, Model] | None = None) -> FastAPI:
     @app.get("/health")
     def health(request: Request):
         body = {"status": "ok", "models": list(request.app.state.models), "backend": backend, "torch_threads": threads,
-                "ort_threads": ort_threads, "serial": serial, "mode": mode, "cache": cache_on}
+                "ort_threads": ort_threads, "serial": serial, "mode": mode, "cache": cache_on,
+                "omp_wait_policy": os.environ.get("OMP_WAIT_POLICY")}
         if mode == "batched":
             body |= {"max_batch_size": max_batch_size, "max_wait_ms": max_wait_ms,
                      "max_queue_size": max_queue_size, "queue_timeout_ms": queue_timeout_ms,
