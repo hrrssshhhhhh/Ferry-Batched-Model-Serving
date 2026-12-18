@@ -1,0 +1,13 @@
+model,backend,batch,n,top1_acc,agree_with_torch,n_disagree,max_abs_logit_diff,label_changes_vs_batch1
+resnet50,torch,1,3925,0.8718,1.0,0,0.0,0
+resnet50,torch,8,3925,0.8718,1.0,0,0.0,0
+resnet50,onnx-fp32,1,3925,0.8718,1.0,0,0.0,0
+resnet50,onnx-fp32,8,3925,0.8718,1.0,0,0.0,0
+resnet50,onnx-int8,1,3925,0.8744,0.9694,120,3.9488,0
+resnet50,onnx-int8,8,3925,0.8744,0.9694,120,3.9488,0
+distilbert,torch,1,872,0.9106,1.0,0,0.0,0
+distilbert,torch,8,872,0.9106,1.0,0,0.0,0
+distilbert,onnx-fp32,1,872,0.9106,1.0,0,0.0,0
+distilbert,onnx-fp32,8,872,0.9106,1.0,0,0.0,0
+distilbert,onnx-int8,1,872,0.9025,0.9782,19,4.8402,0
+distilbert,onnx-int8,8,872,0.9014,0.9771,20,2.7527,17

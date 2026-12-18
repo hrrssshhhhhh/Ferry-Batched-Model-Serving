@@ -18,10 +18,12 @@ class DistilBert(Model):
     def __init__(self):
         self.tokenizer = None
         self.model = None
+        self.id2label = None
 
     def load(self) -> None:
         self.tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
         self.model = AutoModelForSequenceClassification.from_pretrained(MODEL_ID).eval()
+        self.id2label = self.model.config.id2label
 
     def preprocess(self, raw: str) -> list[int]:
         if not isinstance(raw, str) or not raw.strip():
@@ -38,5 +40,4 @@ class DistilBert(Model):
 
     def postprocess(self, outputs: torch.Tensor) -> list[dict]:
         probs, idx = outputs.softmax(dim=1).max(dim=1)
-        id2label = self.model.config.id2label
-        return [{"label": id2label[i], "score": p} for p, i in zip(probs.tolist(), idx.tolist())]
+        return [{"label": self.id2label[i], "score": p} for p, i in zip(probs.tolist(), idx.tolist())]

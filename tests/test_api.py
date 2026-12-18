@@ -1,4 +1,5 @@
 import asyncio
+import os
 import threading
 import time
 
@@ -29,7 +30,9 @@ def test_health():
     assert body["status"] == "ok"
     assert body["models"] == ["dummy", "dummyfile"]
     assert body["torch_threads"] >= 1
+    assert body["ort_threads"] is None  # PyTorch-style models: no ONNX Runtime session
     assert body["serial"] is False
+    assert body["omp_wait_policy"] == os.environ["OMP_WAIT_POLICY"]  # PASSIVE unless preset; see test_models.py
 
 
 def test_predict_text():
@@ -142,6 +145,12 @@ def test_batched_bad_input_is_400_and_skips_batcher(monkeypatch):
 def test_unknown_mode_fails_at_startup(monkeypatch):
     monkeypatch.setenv("FERRY_MODE", "turbo")
     with pytest.raises(ValueError, match="FERRY_MODE"):
+        create_app({"dummy": DummyModel()})
+
+
+def test_unknown_backend_fails_at_startup(monkeypatch):
+    monkeypatch.setenv("FERRY_BACKEND", "tensorrt")
+    with pytest.raises(ValueError, match="FERRY_BACKEND"):
         create_app({"dummy": DummyModel()})
 
 

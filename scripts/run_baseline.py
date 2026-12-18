@@ -44,8 +44,26 @@ def parse_cores(spec: str) -> list[int]:
     return list(range(int(lo), int(hi or lo) + 1))
 
 
+def keep_awake() -> None:
+    """Ask Windows not to sleep while this process lives (no admin, nothing persists): Modern Standby after 10 min
+    without user input froze an unattended run for 390 s. No-op elsewhere."""
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x1 | 0x2)  # ES_CONTINUOUS | SYSTEM | DISPLAY_REQUIRED
+
+
+def max_gap_s(history_csv: Path) -> int:
+    """Largest gap in seconds between consecutive rows of Locust's *_stats_history.csv (one row per second when
+    healthy); 0 for an empty or one-row file. A gap of several seconds means the whole machine stalled (sleep)."""
+    with open(history_csv, newline="") as f:
+        ts = [int(float(r["Timestamp"])) for r in csv.DictReader(f)]
+    return max((b - a for a, b in zip(ts, ts[1:])), default=0)
+
+
 def preflight(cores: list[int]) -> bool:
     """Abort rather than record junk: must be on AC with the benchmark cores mostly idle."""
+    keep_awake()
     plugged = (psutil.sensors_battery() or type("B", (), {"power_plugged": True})).power_plugged
     load = psutil.cpu_percent(interval=10, percpu=True)
     avg = sum(load[c] for c in cores) / len(cores)

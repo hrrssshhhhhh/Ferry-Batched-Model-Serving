@@ -413,6 +413,165 @@ What it shows:
 
 ---
 
+## Part 6 · Phase 4 (chunk A): ONNX Runtime and INT8
+
+Phase 4 asks whether a faster inference engine and 8-bit weights make the same server faster, and what they cost in accuracy. Code: `app/models/onnx_backend.py`, `scripts/export_onnx.py`, `scripts/check_accuracy.py`, `scripts/run_onnx.py`. Live model swap (the model registry) is the second half of Phase 4: see Part 6b below.
+
+**In simple words:** Same restaurant, same waiters, same line rules. I only changed the kitchen: first a faster stove (ONNX Runtime), then smaller, rougher ingredients (INT8). Then I checked whether the food still tastes right and whether it comes out faster.
+
+### ONNX and ONNX Runtime
+
+ONNX is a file format for a trained network: the graph of operations plus the weights, independent of the framework that trained it. ONNX Runtime (ORT) is an inference engine that loads that file, rewrites the graph (constant folding, fusing Conv+BatchNorm+ReLU or the attention block's MatMuls into bigger kernels) and runs it with its own CPU kernels. PyTorch eager mode runs one Python-dispatched operator at a time; ORT sees the whole graph up front, so it can fuse and plan memory. The usual result on CPU is the same outputs, sometimes faster.
+
+**In simple words:** PyTorch follows the recipe one line at a time, reading each step as it goes. ONNX is the recipe written down in full; ONNX Runtime reads the whole thing first, notices which steps can be done together, and then cooks.
+
+### Exporting: one exporter for both models (`scripts/export_onnx.py`)
+
+Both models are exported with `torch.onnx.export(..., dynamo=True)`, the default and maintained exporter in the installed PyTorch (2.15). It traces the model with `torch.export` and needs `dynamic_shapes` to keep a dimension variable: batch for both models (the batcher sends 1 to 8 items), and sequence length for DistilBERT (dynamic padding means every batch has a different length). The example input uses batch 2, because an exporter that sees batch 1 may treat it as a constant. Files are saved as one `.onnx` each (`external_data=False`; both are far below protobuf's 2 GB limit) under `models/<name>/onnx-<precision>/model.onnx`, which `.gitignore` already excludes.
+
+The plan said to use Hugging Face Optimum for DistilBERT. It does not work here: every `optimum-onnx` release pins `transformers < 4.58`, and the older `optimum` that does install fails to import with transformers 5.x. Downgrading transformers would change the model stack Phases 1-3 were measured on, so both models use the same PyTorch exporter instead. A side benefit: one export path to understand and test.
+
+**In simple words:** To get the recipe written down, I used PyTorch's own tool for both models. The plan said to use a Hugging Face tool for the text model, but it only works with older library versions than mine. I marked "how many orders" and, for text, "how long the sentence is" as blanks to fill in later, so the written recipe works for any batch.
+
+### One backend switch, same Model interface (`FERRY_BACKEND`)
+
+`ResNet50Onnx` and `DistilBertOnnx` subclass the PyTorch models and override only `load()` and `predict()`. Preprocessing (decode, resize, tokenize) and postprocessing (softmax, top-5, labels) are inherited, so the batcher, the API and the tests don't change, and an accuracy difference can only come from the model run itself. `FERRY_BACKEND=torch|onnx|onnx-int8` picks the classes at startup; PyTorch stays the default. Each backend has its own `version` string, because the cache key includes the version and an INT8 answer must not be served for a PyTorch request.
+
+**In simple words:** I swapped the stove but kept the same people taking orders and plating the food. If the food changes, it can only be the stove.
+
+### Threads in ONNX Runtime
+
+ORT keeps its own thread pool, separate from PyTorch's. `intra_op_num_threads` is set from the same `FERRY_TORCH_THREADS` setting (10 in the benchmark, one per server core), and `inter_op_num_threads = 1` (run graph nodes one after another; the batcher already runs one batch at a time per model). The count is set explicitly for two reasons: ORT's default is one thread per physical core, which is not what the benchmark pins, and with the default ORT may pin its threads to cores itself, which could ignore the core split between server and Locust. Each ORT session has its own pool, so the two loaded models have two pools of 10; only one model is under load in each benchmark run. `/health` reports the count ORT actually got as `ort_threads` (null on the PyTorch backend).
+
+**In simple words:** The new stove brings its own cooks. I told it exactly how many (10, one per burner I gave the server) so it doesn't hire extra cooks who'd fight for the same burners, or wander over to the load tester's burners.
+
+### INT8 quantization: dynamic vs static
+
+Quantization stores weights (and, for static, activations) as 8-bit integers with a scale and zero point per tensor or per channel, instead of 32-bit floats: four times smaller, and integer matrix multiplies are faster on CPUs with VNNI instructions (this i5-13450HX has AVX-VNNI).
+- **Dynamic (DistilBERT):** weights are converted to INT8 once; the range of each activation is measured at run time, per batch. No calibration data needed. It suits Transformers, whose activations vary a lot between inputs, and their time is mostly in MatMuls.
+- **Static (ResNet-50):** activation ranges are measured once, ahead of time, by running calibration images through the model (MinMax over 100 Imagenette training images, 10 per class, never used in the accuracy check), and stored in the model. Saves the run-time range computation; suits CNNs. Format: QDQ (QuantizeLinear/DequantizeLinear pairs that ORT fuses into integer kernels), unsigned 8-bit activations, signed 8-bit per-channel weights, which is ORT's recommended setup for x86.
+
+Both go through ORT's `quant_pre_process` first (shape inference and graph cleanup). Its symbolic-shape pass fails on the exported DistilBERT graph ("Incomplete symbolic shape inference"), so that pass is skipped for DistilBERT only. A second trap: a save inside the quantization tools dropped a 260 MB `<uuid>.data` file into the current directory (the repo root), so quantization now runs inside a temporary directory.
+
+**In simple words:** INT8 is like rounding every ingredient to the nearest whole gram instead of weighing to the milligram: lighter to carry, quicker to measure, a little less precise. For the text model, I round the ingredients once and measure the sauce fresh each time (dynamic). For the image model, I taste 100 sample dishes first to learn the usual range of every sauce, then fix the measuring cups in advance (static).
+
+### How the accuracy check works (`scripts/check_accuracy.py`)
+
+Labelled data, downloaded by `scripts/fetch_eval_data.py` into `data/` (gitignored): Imagenette validation (3,925 images from 10 ImageNet classes; ImageNet-val itself is gated) and SST-2 validation (872 sentences). Every backend runs the server's own `preprocess` and `predict`, at batch 1 and at batch 8 (the server's largest batch). Reported per backend and batch size: top-1 accuracy (for ResNet over all 1,000 classes, so confusing a tench with any other fish counts as wrong), how often its top-1 agrees with PyTorch's at the same batch size (as a rate and as a count), the largest logit difference from PyTorch, and how many answers changed compared with the same backend at batch 1. Agreement is the more sensitive number: two backends can have the same accuracy while getting different images right. The first run used batches of 32, which the server never forms; the final numbers, at batch 1 and 8, are in "Results" below.
+
+**In simple words:** I gave each kitchen the same 3,925 photos and 872 sentences with known answers, and counted correct answers. I also counted how often each one gave the same answer as the original kitchen, which shows changes even when the total score happens to stay the same.
+
+### Dynamic INT8 depends on batch-mates
+
+ORT's dynamic quantization (`DynamicQuantizeLinear`) computes one activation scale and zero point for the whole input tensor of each MatMul, and that tensor holds every sentence in the batch, padding included. So a sentence's INT8 logits depend on which other sentences share its batch, and in rare borderline cases its label can flip. Static INT8 (ResNet) uses fixed scales from calibration, so it does not have this effect. That is why accuracy is now reported at batch 1 (no batch-mates) and batch 8, with a column counting answers that changed between the two.
+
+**In simple words:** For the text model, the measuring cup is resized for each tray of orders, based on the biggest item on the tray. The same sentence can be measured a bit differently depending on what else is on its tray, so I now check it alone and on a full tray of 8.
+
+### ResNet INT8 "beating" fp32 is noise
+
+In the first run, ResNet-50 INT8 scored 0.8744 against 0.8718 for fp32. That is about 10 images out of 3,925, while roughly 120 answers differed between the two, so it is noise, not a gain. Also, the 100 calibration images and the test images come from the same 10 Imagenette classes, which flatters static INT8: the loss on general 1,000-class traffic may be larger than this check shows.
+
+**In simple words:** The rounded kitchen got 10 more dishes right out of almost 4,000, but it also gave a different answer on about 120 of them. That is a coin toss, not an improvement. And I tuned its measuring cups on the same 10 kinds of dish I tested on, so on the full menu it could do worse.
+
+### A manifest per export (`manifest.json`)
+
+Each exported file sits in `models/<name>/<version>/` (`onnx-fp32`, `onnx-int8`) next to a `manifest.json` with the source weights it came from (the PyTorch model's `version`: the torchvision weights name or the Hugging Face model id), the precision and the opset. On load, the backend refuses an export whose source differs from the weights the code loads now ("stale export"), before opening a session, and builds its `version` string from the source and the folder name. Without this, an update to torchvision's `DEFAULT` weights or to `MODEL_ID` would leave an old `.onnx` quietly serving answers from other weights under a new name. The folder layout and manifest are also what the model registry (Phase 4 chunk B, `POST /admin/models/{name}/activate/{version}`) will read.
+
+**In simple words:** Every written-down recipe now carries a label saying which original recipe it was copied from. If the original changes, the kitchen refuses the old copy instead of cooking from it, and the label is how the menu board will later know which versions exist.
+
+### Thread spin-waiting: 100% CPU is not 100% useful work
+
+When a thread pool finishes a batch, its threads do not sleep right away: by default they spin (busy-loop on the CPU) for a while, so the next batch can start a few microseconds sooner. ONNX Runtime controls this with the session option `session.intra_op.allow_spinning` (default on), PyTorch's OpenMP pool with the environment variable `OMP_WAIT_POLICY` (`PASSIVE` = sleep when idle), which the OpenMP runtime reads once when torch loads it, so it must be set before the first `import torch`. In the batched server the inference threads share the same 10 cores with the threads that decode uploaded images (`asyncio.to_thread`). Spinning inference threads kept all 10 cores busy between batches, so the decode threads waited for a core, batches arrived late and small, and the server showed 100% CPU while doing little. Diagnostic runs (not the final benchmark table, which comes later; ResNet-50, batched, server on 10 cores, 50 Locust users, 60 s, 3-4 runs each): ONNX Runtime INT8 went from ~13.5 req/s with p50 3.4 s (and one run at 33.9 req/s, so unstable) to 100-110 req/s with p50 ~470 ms and stable runs once spinning was off; PyTorch went from 17-22 to 26-28 req/s with `OMP_WAIT_POLICY=PASSIVE`. Both are now off by default: `app/models/onnx_backend.py` sets `allow_spinning=0`, and `app/__init__.py` sets `OMP_WAIT_POLICY=PASSIVE` with `setdefault`, so an explicit value in the environment still wins; `/health` reports it as `omp_wait_policy`. The Phase 2 batched PyTorch numbers in `results/README.md` were measured with spinning on, so they understate batched PyTorch. The same runs showed that background Windows processes (Defender, WMI providers) used about one core during a run, so `scripts/run_onnx.py` now records that as `other_cpu_cores` and warns above 1.0. The lesson: 100% CPU is not 100% useful work; check throughput, not utilisation.
+
+**In simple words:** Between orders, the cooks paced in place next to the burners instead of stepping aside, so the prep cooks who unwrap the ingredients could not get to a burner. The kitchen looked flat out but served few dishes. Telling the cooks to step aside when idle made the same kitchen serve several times more.
+
+### The machine went to sleep mid-benchmark
+
+One unattended `run_onnx.py` run reported 12 req/s with a 340 ms median at 50 closed-loop users. Those two numbers cannot both be true: 50 users each waiting ~0.34 s per request would make about 140 req/s. Locust's per-second stats history (`*_stats_history.csv`) had no rows from t=35 s to t=425 s, and one request took 390 s. The Windows System log showed Kernel-Power 506 ("entering Modern Standby") and 507 ("exiting") at exactly those times: the laptop's power plan sleeps after 10 minutes without user input, even on AC, and that froze the whole machine, server and Locust included. An earlier "stalled" benchmark was most likely the same. The fix: `preflight()` now calls `keep_awake()`, which asks Windows (`SetThreadExecutionState`) not to sleep while the script runs, with no admin rights and no permanent settings change; and `max_gap_s` reads the largest gap in the stats history, so a run with a gap over 3 s is discarded and repeated (`run_onnx.py`) or fails (`run_swap.py`). The lesson: a number that contradicts another number from the same run is a measurement bug, not a result.
+
+**In simple words:** The stopwatch said the kitchen served very few dishes, yet each dish was quick. That cannot both be true, and it turned out the whole building had dozed off for six minutes in the middle of the timing. Now the building is told to stay awake, and any timing with a hole in it is thrown away and done again.
+
+### Results: PyTorch vs ONNX vs INT8 (Experiment 3)
+
+Setup: 50 closed-loop users, server on cores 0-9, Locust on 10-11, 30 s warm-up, 60 s measured, cache off, a fresh server per run, 3 runs per point with the backend order rotated, spin-waiting off everywhere, on AC. Batched = batch 8, wait 5 ms, 10 threads; naive = unbatched, each request its own call on 1 thread, many in parallel (see "What 'naive' means here"). Medians of 3; full table with min-max and the accuracy table in `results/README.md`. One ResNet INT8 run was invalid (the laptop slept, see above) and was replaced by a re-run.
+
+| model | backend | batched req/s (p95 ms) | naive req/s (p95 ms) | top-1 accuracy (batch 1 / 8) |
+|---|---|---|---|---|
+| ResNet-50 | PyTorch | 27.9 (2,000) | 29.9 (2,200) | 87.18% / 87.18% |
+| ResNet-50 | ONNX fp32 | 51.0 (1,100) | 55.8 (1,300) | 87.18% / 87.18% |
+| ResNet-50 | ONNX static INT8 | 141.7 (400) | 162.8 (480) | 87.44% / 87.44% |
+| DistilBERT | PyTorch | 142.7 (420) | 118.2 (500) | 91.06% / 91.06% |
+| DistilBERT | ONNX fp32 | 152.8 (400) | 181.4 (490) | 91.06% / 91.06% |
+| DistilBERT | ONNX dynamic INT8 | 272.3 (240) | 621.9 (98) | 90.25% / 90.14% |
+
+What it shows:
+- ONNX Runtime fp32 gave exactly PyTorch's answers on both test sets and was faster: about 1.8-1.9x for ResNet-50, about 1.1-1.5x for DistilBERT (same mode).
+- Static INT8 made ResNet-50 about 5x faster than PyTorch with no measurable accuracy loss: 120 of 3,925 answers differ from PyTorch's and the score moved +0.26 points (about 10 images), which is noise (see "ResNet INT8 'beating' fp32 is noise"). Dynamic INT8 made DistilBERT 1.9x (batched) to 5.3x (naive) faster than PyTorch in the same mode, for about 0.8-0.9 accuracy points, and 17 of 872 sentences changed label between batch 1 and batch 8 (see "Dynamic INT8 depends on batch-mates").
+- **Naive beat batched** in every ONNX case and for ResNet-50 on PyTorch. Only DistilBERT on PyTorch gained from batching (1.21x). The faster the model, the bigger the gap: DistilBERT INT8 naive 621.9 vs batched 272.3 req/s. Possible reasons, **not tested**: one call spread over 10 threads scales worse than 10 one-thread calls side by side; a DistilBERT batch pads every sentence to the longest one, so it does work one-at-a-time does not; dynamic INT8 recomputes its scales for each batch over that padded tensor.
+- With spinning off, PyTorch batched / naive is 0.93x for ResNet-50 (Phase 2 measured 0.79x with spinning on) and 1.21x for DistilBERT (Phase 2: 1.25x). Part 4's numbers are superseded for this comparison.
+- Background processes (mostly a WMI provider, likely polled by a hardware-monitoring app, plus Defender) used 2.3-4.1 cores (median 3.2) in every valid run. That is steady, so the comparisons are fair, but absolute numbers on a clean machine would probably be higher.
+
+**In simple words:** The faster stove (ONNX Runtime) cooked the same dishes, exactly the same, about twice as fast for photos and a bit faster for text. Rounded ingredients (INT8) were the big win: the photo kitchen served about five times as many customers as the original and got the same answers as often. The text kitchen got two to five times faster but made a few more mistakes, and a few of its answers depended on what else was on the tray. And the surprise: with these fast stoves, cooking one order at a time on ten small burners beat grouping eight orders onto one big burner. I have guesses why, but I have not tested them.
+
+---
+
+## Part 6b · Phase 4 (chunk B): model registry and live swap
+
+Change which version of a model serves traffic while the server is under load, without failing a single request. Code: `app/models/registry.py`, the `/admin` routes in `app/main.py`, `app/batcher.py`, `scripts/run_swap.py`. The swap load test result is at the end of this part.
+
+**In simple words:** Changing the stove in the middle of dinner service without any customer noticing.
+
+### A model registry from folders (`app/models/registry.py`)
+
+A model's versions are `torch` (the built-in PyTorch weights, always there) plus every folder `models/<name>/<version>/` that holds a `manifest.json`, which is exactly what the export script writes. `build(name, version)` returns a new, unloaded model object of the right class: `ResNet50`/`DistilBert` for `torch`, `ResNet50Onnx`/`DistilBertOnnx` with the folder name otherwise. Startup uses the same function: `FERRY_BACKEND=onnx` simply means "start on `onnx-fp32`". The registry id (`onnx-int8`) and the model's `version` string (`IMAGENET1K_V2-onnx-int8`, source weights plus folder) are different things: the id picks the folder, the string goes into the cache key and the response.
+
+**In simple words:** The menu board is the shelf of written recipes: if a recipe has its label, it is on the menu. The original cookbook is always on the menu.
+
+### Hot swap between batches, never mid-batch
+
+`POST /admin/models/{name}/activate/{version}` builds the new model and runs its `load()` in a worker thread (`asyncio.to_thread`), so the event loop keeps taking requests and the old model keeps serving while the new weights load. Then, on the event loop and with no `await` in between, it points `app.state.models[name]` and the batcher's `model` at the new object. Nothing stops or drains: requests that arrive afterwards go to the new model, the batch already running finishes on the old one. Mid-batch is ruled out because a batch is one `predict` call plus one `postprocess` call on one object; mixing two objects would postprocess one version's outputs with the other's code (other labels, other output shapes). One swap per model at a time (a second gets 409), and a failed load (missing file, stale export) answers 500 and leaves the old version active.
+
+**In simple words:** The new stove is set up next to the old one while the old one keeps cooking. When it is hot, the next order goes on the new stove. The dish already on the old stove finishes there; nothing is moved between stoves halfway through.
+
+### Read the model reference once per batch
+
+The batcher used to call `self.model.predict(...)` and then `self.model.postprocess(...)`. With swaps, `self.model` can change between those two lines (the swap runs on the event loop while the batch runs in the inference thread), so one batch could mix two versions. Now `_execute` copies `model = self.model` once when it dispatches a batch and passes that object to `predict`, `postprocess` and any one-by-one retries, and returns it with each result. `predict()` uses the returned model for the response's `"version"` and for the cache key: a request that looked up the cache under the old version, then waited in the queue during a swap, is stored under the version that actually ran it. Items in the queue were preprocessed by the old object and run on the new one, which is only correct if every version of a model preprocesses identically. They do (the ONNX classes inherit `preprocess`), and the swap refuses a model class whose `preprocess` differs.
+
+**In simple words:** The cook looks at which stove to use once per tray, not once per step, so a tray is never started on one stove and finished on another. The receipt says which stove cooked it.
+
+### Freeing the old model
+
+Python frees an object when the last reference to it disappears. After a swap, the old model is referenced only by the batch still running on it and by the requests that were holding it; when they finish it is freed (the ORT session or the torch module with it). A test holds a `weakref` to the old model and checks it is dead after a swap and a `gc.collect()`. That test found a real leak: the startup code loaded models in a `for m in ...` loop inside the lifespan function, which stays suspended at its `yield` for the server's whole life, so its local `m` kept the last startup model alive forever. The loop variable is now cleared after loading.
+
+**In simple words:** The old stove is carried out once the last dish on it is served. A test checks it really leaves the kitchen; the first time, it didn't, because the opening-shift checklist still had a finger on it.
+
+### Where the free happens, and why one process
+
+The last reference to the old model usually goes when its last in-flight response finishes, which happens on the event loop thread. So the ORT session's (or torch module's) destructor runs there: a millisecond-scale pause of the loop, not a failure. The swap state (which version is active, the loaded model objects) lives in one process's memory, so the server must run as a single Uvicorn worker: with several workers, a swap call reaches only one of them and the others keep the old version. That matters for the Docker image in Phase 5, which must also take `FERRY_ADMIN_TOKEN` at run time (`docker run -e ...`), never baked into the image, where anyone who can pull it can read it.
+
+**In simple words:** The old stove is carried out by the waiter who serves its last dish, which holds him up for a moment. And there is only one kitchen: with two, a swap would change the stove in just one of them. The key to the stove room is handed over at opening time, never painted on the door.
+
+### Admin auth: a secret token, constant-time compare, off by default
+
+Every `/admin/*` route sits on one `APIRouter` whose dependency checks the token, so a future admin route cannot forget it. The token comes from `FERRY_ADMIN_TOKEN` and must arrive as `Authorization: Bearer <token>`, otherwise 401. The comparison uses `hmac.compare_digest`, which takes the same time however many leading characters match; a plain `==` stops at the first differing character, and over many requests that timing difference can reveal the token one character at a time. Without the variable, admin is disabled and every `/admin/*` route answers 404 (logged once at startup): a forgotten setting then fails closed instead of exposing an unprotected model switch. The token is never logged, and the swap test generates a fresh random one each run.
+
+**In simple words:** Only someone with the key can change the stove. The lock takes the same time to say no to any wrong key, so nobody can guess the key from how long it takes. And if no key was ever cut, the door to the stove room just isn't there.
+
+### Results: five live swaps under load, 0 failed requests
+
+Setup (`scripts/run_swap.py`): batched ResNet-50 server starting on PyTorch, the shipped limits (queue 64, 2 s queue timeout), cache off, 30 closed-loop users for 90 s, server on cores 0-9, Locust on 10-11. First a control run with no swaps, to show the load alone fails nothing; then the same load with a swap every 15 s. 30 users, not 50, because at about 28 req/s 50 users already wait about 1.8 s per request (p95 2.0 s in the Experiment 3 table), at the edge of the 2 s timeout.
+
+| run | swaps | requests | failed | req/s | max gap in Locust history |
+|---|---|---|---|---|---|
+| control | none | 2,540 | 0 | 28.3 | 2 s |
+| swap | fp32 -> INT8 -> PyTorch -> fp32 -> INT8, all HTTP 200, 0.17-0.79 s each | 6,737 | 0 | 75.0 | 1 s |
+
+What it shows: every swap succeeded, each took under a second from the call to the switch (the INT8 load is the fastest, PyTorch the slowest), and no request failed. The swap run's higher req/s is not a swap effect: it spent about two thirds of its time on the faster ONNX versions, while the control stayed on PyTorch. One run of each, at one load level.
+
+**In simple words:** During dinner service, I changed the stove five times, each in under a second, and not one customer out of 6,737 was turned away or left waiting too long.
+
+---
+
 ## Quick interview answers (so far)
 
 - **"Why not just use Triton or Ray Serve?"** They already do dynamic batching; I built my own to understand the mechanics, then modelled the design on theirs (size-or-timeout, max queue delay).
@@ -420,7 +579,7 @@ What it shows:
 - **"Why one inference thread per model?"** Two concurrent batches would fight over the same cores; one worker using all torch threads is cleaner.
 - **"Why preprocess before queueing?"** Decoding in the batcher serialises it and makes the batcher the bottleneck.
 - **"Why p99 and not average?"** Averages hide the slow tail that real users feel.
-- **"Did batching help?"** Depends on the model and hardware: +25% for DistilBERT, −20% for ResNet-50 on CPU, with repeated runs and a tuned baseline.
+- **"Did batching help?"** Depends on the model and hardware. On this laptop CPU at 50 users, with spin-waiting off: +21% for DistilBERT on PyTorch, -7% for ResNet-50 on PyTorch, and slower in every ONNX case (DistilBERT INT8: 272 batched vs 622 req/s one-at-a-time). The Phase 2 figures (+25% / -20%) were measured with spinning on.
 - **"What went wrong along the way?"** Benchmarks invalidated by battery power and busy cores; fixed with core pinning, a preflight check, repeats and medians.
 - **"What happens when traffic exceeds capacity?"** In batched mode, a bounded queue per model (64 by default, 24 for ResNet-50 on my laptop via `FERRY_MAX_QUEUE_SIZE_RESNET50`) sheds the excess with 429 + `Retry-After`, and a 2 s queue timeout returns 504, so accepted requests stay fast instead of everyone getting slower forever.
 - **"Why not `asyncio.wait_for` for the timeout?"** It would cancel requests whose batch is already running and throw away computed results. Per-request timers are cancelled at dispatch: once dispatched, always finishes.
@@ -436,3 +595,8 @@ What it shows:
 - **"Why check for a full queue before preprocessing, and why check again?"** So a 429 doesn't pay for decoding or tokenizing. Preprocessing runs in a thread and the queue can fill meanwhile, so `put_nowait` in `submit` stays the real check.
 - **"Did shedding before preprocessing help?"** Not clearly: DistilBERT 200/s went from 67.6 and 83.5 to 83.4 and 86.3. Two runs each, overlapping ranges, so I don't claim it.
 - **"Any benchmark surprises?"** `--limit-concurrency` counts idle keep-alive connections (4,402 of 7,000 requests got Uvicorn 503s at 512), and a 5 s keep-alive equal to the users' 5 s send period caused connection resets; fixed with 4096 and `--timeout-keep-alive 30`.
+- **"What did ONNX Runtime and INT8 buy you?"** On this laptop CPU, 50 users: static INT8 made ResNet-50 about 5x faster than PyTorch (141.7 vs 27.9 req/s batched) with no measurable accuracy loss on Imagenette (87.44% vs 87.18%, within noise; calibrated on the same 10 classes it was tested on, so general traffic may lose more). ONNX fp32 alone was about 1.8x for ResNet-50 with identical answers.
+- **"Any accuracy cost?"** Dynamic INT8 cost DistilBERT about 0.8-0.9 points on SST-2 (90.25% / 90.14% vs 91.06%), and because its scales are computed per batch, 17 of 872 sentences changed label between batch 1 and batch 8. Static INT8 has fixed scales and changed none.
+- **"Biggest surprise?"** With fast models, batching lost on CPU: DistilBERT INT8 served 622 req/s unbatched (each request its own 1-thread call, many in parallel), against 272 req/s in batches of 8 on 10 threads (same laptop, 50 users). I have hypotheses (thread scaling, padding to the longest sentence, per-batch INT8 scales) but haven't tested them.
+- **"Can you swap models live?"** Yes: five swaps (fp32, INT8, PyTorch) every 15 s under 30-user load, each 0.17-0.79 s, 0 failed requests out of 6,737. The swap happens between batches, so a batch never mixes versions.
+- **"How did you know a benchmark run was bad?"** Its numbers contradicted each other: 12 req/s with a 340 ms median at 50 users should be about 140 req/s. The laptop had entered Modern Standby for 6.5 minutes mid-run; the scripts now keep it awake and discard any run with a gap over 3 s in Locust's per-second history.

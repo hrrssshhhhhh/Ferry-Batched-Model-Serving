@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.168.1",
+    "onnxruntime>=1.32.0",
     "pillow>=13.0.0",
     "python-multipart>=0.0.34",
     "redis>=8.2.1",
@@ -38,6 +39,8 @@ dev = [
     "fakeredis>=2.41.0",
     "httpx>=0.29.0",
     "locust>=2.48.0",
+    "onnx>=1.23.2",
+    "onnxscript>=0.7.2",
     "psutil>=7.2.2",
     "pytest>=9.2.0",
 ]

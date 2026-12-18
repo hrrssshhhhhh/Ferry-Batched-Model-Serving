@@ -1,0 +1,19 @@
+model,backend,mode,run,users,req_per_s,p50_ms,p95_ms,p99_ms,failures,threads,server_cores,locust_cores,cpu_model,logical_cores,ram_gb,commit,power_plugged,max_batch_size,max_wait_ms,ort_version,onnx_sha,omp_wait_policy,other_cpu_cores
+resnet50,torch,batched,0,50,26.45,1800.0,2200.0,2300.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,,PASSIVE,3.56
+resnet50,onnx,batched,0,50,51.05,940.0,1100.0,1200.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,d175790e099f,PASSIVE,3.06
+resnet50,onnx-int8,batched,0,50,140.7,340.0,410.0,430.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,03bb78bc2da2,PASSIVE,3.29
+resnet50,onnx,batched,1,50,48.26,1000.0,1200.0,1300.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,d175790e099f,PASSIVE,3.88
+resnet50,onnx-int8,batched,1,50,142.52,330.0,400.0,430.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,03bb78bc2da2,PASSIVE,3.12
+resnet50,torch,batched,1,50,27.95,1700.0,2000.0,2100.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,,PASSIVE,3.27
+resnet50,onnx-int8,batched,2,50,12.01,340.0,400.0,450.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,03bb78bc2da2,PASSIVE,0.35
+resnet50,torch,batched,2,50,28.63,1700.0,2000.0,2000.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,,PASSIVE,3.55
+resnet50,onnx,batched,2,50,52.83,910.0,1100.0,1100.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,d175790e099f,PASSIVE,3.14
+distilbert,torch,batched,0,50,143.25,340.0,420.0,450.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,,PASSIVE,2.81
+distilbert,onnx,batched,0,50,152.76,320.0,400.0,440.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,c49789d2c102,PASSIVE,3.04
+distilbert,onnx-int8,batched,0,50,306.22,160.0,200.0,230.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,76c5f0825c45,PASSIVE,3.34
+distilbert,onnx,batched,1,50,153.84,320.0,400.0,450.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,c49789d2c102,PASSIVE,2.71
+distilbert,onnx-int8,batched,1,50,258.5,190.0,250.0,300.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,76c5f0825c45,PASSIVE,4.03
+distilbert,torch,batched,1,50,135.87,360.0,450.0,520.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,,PASSIVE,3.75
+distilbert,onnx-int8,batched,2,50,272.3,180.0,240.0,270.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,76c5f0825c45,PASSIVE,3.69
+distilbert,torch,batched,2,50,142.72,350.0,420.0,450.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,,PASSIVE,2.91
+distilbert,onnx,batched,2,50,141.34,350.0,420.0,450.0,0,10,"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]","[10, 11]",13th Gen Intel(R) Core(TM) i5-13450HX,16,15.7,3f1f770,True,8,5.0,1.32.0,c49789d2c102,PASSIVE,3.64

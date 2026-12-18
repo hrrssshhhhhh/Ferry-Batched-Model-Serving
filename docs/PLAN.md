@@ -143,13 +143,15 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 
 ### Phase 4 — Faster models + live model swap (weeks 4–5)
 
-- [ ] Export ResNet-50 to ONNX with `torch.onnx.export` and DistilBERT with Hugging Face Optimum. Keep the batch dimension dynamic: use `dynamic_axes` with the classic exporter, or `dynamic_shapes` with `dynamo=True`; pick one exporter and stick with it
-- [ ] Add an ONNX Runtime backend behind the same Model interface
-- [ ] INT8 quantization: dynamic for DistilBERT, static (with about 100 calibration images) for ResNet-50
-- [ ] Check accuracy loss on a small labelled sample: Imagenette or ImageNet-V2 for ResNet-50 (ImageNet-val itself is gated), SST-2 validation for DistilBERT
-- [ ] Model registry: `models/<name>/<version>/`; endpoint `POST /admin/models/{name}/activate/{version}` loads the new version in the background, then switches with no dropped requests. Swap the model reference only between batches, so in-flight batches finish on the old version, then free the old model. Protect every `/admin/*` route with a secret token (from an environment variable, never committed) before anything goes public
+- [x] Export ResNet-50 to ONNX with `torch.onnx.export` and DistilBERT with Hugging Face Optimum. Keep the batch dimension dynamic: use `dynamic_axes` with the classic exporter, or `dynamic_shapes` with `dynamo=True`; pick one exporter and stick with it
+- [x] Add an ONNX Runtime backend behind the same Model interface
+- [x] INT8 quantization: dynamic for DistilBERT, static (with about 100 calibration images) for ResNet-50
+- [x] Check accuracy loss on a small labelled sample: Imagenette or ImageNet-V2 for ResNet-50 (ImageNet-val itself is gated), SST-2 validation for DistilBERT
+- [x] Model registry: `models/<name>/<version>/`; endpoint `POST /admin/models/{name}/activate/{version}` loads the new version in the background, then switches with no dropped requests. Swap the model reference only between batches, so in-flight batches finish on the old version, then free the old model. Protect every `/admin/*` route with a secret token (from an environment variable, never committed) before anything goes public
 
 **Done when:** you have a table of PyTorch vs ONNX vs INT8 speed and accuracy, and a swap during a load test shows 0 failed requests.
+
+Met: speed and accuracy tables in `results/README.md`, "Phase 4: PyTorch vs ONNX vs INT8"; the swap test (5 swaps under load, 0 failed of 6,737 requests) in the same section. Deviation: both models exported with `torch.onnx.export(dynamo=True)`, not Optimum (see docs/LEARNING.md, "Exporting").
 
 ### Phase 5 — Monitoring + Docker (week 6)
 
@@ -187,6 +189,19 @@ A small web page that a recruiter or professor can open and understand in 10 sec
 - [ ] When the instance is off, the page shows a "demo offline" notice and plays the recorded GIF instead
 
 **Done when:** a friend opens the Vercel link on their phone, runs a prediction and the 100-user burst, and can tell you what batching did.
+
+## Open questions (found in Phase 4, not yet resolved)
+
+Each item names the phase where it should be settled. Details and numbers are in `results/README.md` ("Phase 4") and `docs/LEARNING.md` (Parts 6 and 6b).
+
+- [ ] **Phase 5:** Run the server as a single uvicorn worker: live-swap state lives in one process, so with several workers an activate call reaches only one of them. Pass `FERRY_ADMIN_TOKEN` when the container starts, never in the Dockerfile or image
+- [ ] **Phase 5:** Label metrics by the version that served each request (the `version` field), not by `/health`'s `backend`, which only shows the startup backend
+- [ ] **Before the Phase 6 benchmarks:** Find out what uses 2.3–4.1 cores during every run (mostly `WmiPrvSE`, CIMWin32 provider, about 1.9 cores, busy only under load). Test: plain CPU load with no server and watch `WmiPrvSE`; if it rises, a monitoring app (Dell/Alienware) is reacting to load, so quit it for benchmark runs
+- [ ] **Phase 6, Experiments 1–3:** Batching loses to the naive server (1 thread per request, many in parallel) in 5 of 6 cases at 50 users; only PyTorch DistilBERT gains (1.21x). Untested hypotheses: one call over 10 threads scales worse than 10 one-thread calls; DistilBERT batches pad to the longest sentence. Try several smaller batches in parallel (for example 2–3 batch workers with 3–5 threads each)
+- [ ] **Phase 6, Experiment 1:** Re-record the naive baselines (`baseline_threads1.csv`, `baseline.csv`): they were measured with thread spin-waiting on
+- [ ] **Before making DistilBERT INT8 a default:** Dynamic INT8 gives a different answer for 17 of 872 sentences depending on their batch-mates, and the cache keeps whichever answer came first. Options: serve fp32, try static INT8, or accept and document it
+- [ ] **Phase 6 (optional):** ResNet INT8 accuracy was calibrated and tested on the same 10 Imagenette classes; check on ImageNet-V2 for a general claim
+- [ ] **Later (low priority):** Review nits from chunk B: a swap call cancelled mid-load releases the 409 guard while the load continues; the old model is freed on the event-loop thread (millisecond blip)
 
 ## Experiments and metrics
 

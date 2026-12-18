@@ -39,3 +39,34 @@ def test_parse_status_splits_by_status(tmp_path):
     assert parse_status(f) == {"n_200": 100, "n_429": 40, "n_504": 5, "n_5xx_other": 2, "n_conn_err": 3, "n_other": 1,
                                "p50_200_ms": 50.0, "p95_200_ms": 90.0, "p99_200_ms": 95.0,
                                "req_per_s": 2.52, "n_total": 151}
+
+
+def test_other_cpu_cores_skips_server_idle_and_short_lived():
+    from scripts.run_onnx import other_cpu_cores
+
+    before = {0: 0.0, 1: 10.0, 2: 5.0, 3: 1.0}  # 0 idle, 1 server, 3 exits (or is Locust)
+    after = {0: 99.0, 1: 70.0, 2: 35.0, 4: 50.0}  # 4 started mid-window
+    assert other_cpu_cores(before, after, {1}, 60.0) == 0.5
+
+
+HISTORY_HEADER = "Timestamp,User Count,Type,Name,Requests/s\n"
+
+
+def test_max_gap_s(tmp_path):
+    from scripts.run_baseline import max_gap_s
+
+    f = tmp_path / "x_stats_history.csv"
+    f.write_text(HISTORY_HEADER + "".join(f"{t},50,,Aggregated,140.0\n" for t in (100, 101, 102, 492, 493)))
+    assert max_gap_s(f) == 390  # the Modern Standby freeze
+    f.write_text(HISTORY_HEADER + "".join(f"{t},50,,Aggregated,140.0\n" for t in range(100, 160)))
+    assert max_gap_s(f) == 1
+    f.write_text(HISTORY_HEADER + "100,0,,Aggregated,0.0\n")
+    assert max_gap_s(f) == 0
+    f.write_text(HISTORY_HEADER)
+    assert max_gap_s(f) == 0
+
+
+def test_keep_awake_returns():
+    from scripts.run_baseline import keep_awake
+
+    assert keep_awake() is None
