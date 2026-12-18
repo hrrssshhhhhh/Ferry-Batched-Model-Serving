@@ -26,9 +26,9 @@ def manifest_source(name: str, version: str, current: str) -> str:
     path = onnx_path(name, version).parent / "manifest.json"
     if not path.exists():
         raise FileNotFoundError(f"{path} not found: re-{EXPORT_HINT}")
-    source = json.loads(path.read_text(encoding="utf-8"))["source"]
+    source = json.loads(path.read_text(encoding="utf-8")).get("source")
     if source != current:
-        raise RuntimeError(f"stale export: {source} != {current}; re-run scripts.export_onnx")
+        raise RuntimeError(f"stale export: {path} says source {source!r}, the code loads {current!r}; re-{EXPORT_HINT}")
     return source
 
 

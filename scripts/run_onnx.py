@@ -80,7 +80,7 @@ def main():
     rows = []
     for model in models:
         for run in range(repeats):
-            for backend in BACKENDS[run % 3:] + BACKENDS[:run % 3]:  # rotate so no backend always goes first
+            for backend in BACKENDS[run % len(BACKENDS):] + BACKENDS[:run % len(BACKENDS)]:  # rotate so no backend always goes first
                 os.environ["FERRY_BACKEND"] = backend  # start_server passes os.environ on
                 server, health = start_server(server_cores, False, threads, mode)
                 try:

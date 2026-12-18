@@ -83,7 +83,7 @@ def test_onnx_backend_refuses_stale_export(monkeypatch, tmp_path):
     folder = tmp_path / "resnet50" / "onnx-fp32"
     folder.mkdir(parents=True)  # manifest only, no model.onnx: the check must fail before a session is opened
     (folder / "manifest.json").write_text(json.dumps({"source": "OLD_WEIGHTS", "precision": "fp32", "opset": 18}))
-    with pytest.raises(RuntimeError, match="stale export: OLD_WEIGHTS != "):
+    with pytest.raises(RuntimeError, match="stale export: .*'OLD_WEIGHTS'.*export_onnx"):
         onnx_backend.ResNet50Onnx("fp32").load()
 
 
