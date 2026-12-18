@@ -469,9 +469,9 @@ ORT's dynamic quantization (`DynamicQuantizeLinear`) computes one activation sca
 
 ### ResNet INT8 "beating" fp32 is noise
 
-In the first run, ResNet-50 INT8 scored 0.8744 against 0.8718 for fp32. That is about 10 images out of 3,925, while roughly 120 answers flipped between the two in both directions, so it is noise, not a gain. Also, the 100 calibration images and the test images come from the same 10 Imagenette classes, which flatters static INT8: the loss on general 1,000-class traffic may be larger than this check shows.
+In the first run, ResNet-50 INT8 scored 0.8744 against 0.8718 for fp32. That is about 10 images out of 3,925, while roughly 120 answers differed between the two, so it is noise, not a gain. Also, the 100 calibration images and the test images come from the same 10 Imagenette classes, which flatters static INT8: the loss on general 1,000-class traffic may be larger than this check shows.
 
-**In simple words:** The rounded kitchen got 10 more dishes right out of almost 4,000, but it also changed about 120 answers each way. That is a coin toss, not an improvement. And I tuned its measuring cups on the same 10 kinds of dish I tested on, so on the full menu it could do worse.
+**In simple words:** The rounded kitchen got 10 more dishes right out of almost 4,000, but it also gave a different answer on about 120 of them. That is a coin toss, not an improvement. And I tuned its measuring cups on the same 10 kinds of dish I tested on, so on the full menu it could do worse.
 
 ### A manifest per export (`manifest.json`)
 
@@ -493,7 +493,7 @@ One unattended `run_onnx.py` run reported 12 req/s with a 340 ms median at 50 cl
 
 ### Results: PyTorch vs ONNX vs INT8 (Experiment 3)
 
-Setup: 50 closed-loop users, server on cores 0-9, Locust on 10-11, 30 s warm-up, 60 s measured, cache off, a fresh server per run, 3 runs per point with the backend order rotated, spin-waiting off everywhere, on AC. Batched = batch 8, wait 5 ms, 10 threads; naive = one request at a time on 1 thread. Medians of 3; full table with min-max and the accuracy table in `results/README.md`. One ResNet INT8 run was invalid (the laptop slept, see above) and was replaced by a re-run.
+Setup: 50 closed-loop users, server on cores 0-9, Locust on 10-11, 30 s warm-up, 60 s measured, cache off, a fresh server per run, 3 runs per point with the backend order rotated, spin-waiting off everywhere, on AC. Batched = batch 8, wait 5 ms, 10 threads; naive = unbatched, each request its own call on 1 thread, many in parallel (see "What 'naive' means here"). Medians of 3; full table with min-max and the accuracy table in `results/README.md`. One ResNet INT8 run was invalid (the laptop slept, see above) and was replaced by a re-run.
 
 | model | backend | batched req/s (p95 ms) | naive req/s (p95 ms) | top-1 accuracy (batch 1 / 8) |
 |---|---|---|---|---|
@@ -506,10 +506,10 @@ Setup: 50 closed-loop users, server on cores 0-9, Locust on 10-11, 30 s warm-up,
 
 What it shows:
 - ONNX Runtime fp32 gave exactly PyTorch's answers on both test sets and was faster: about 1.8-1.9x for ResNet-50, about 1.1-1.5x for DistilBERT (same mode).
-- Static INT8 made ResNet-50 about 5x faster than PyTorch with no measurable accuracy loss: 120 of 3,925 answers changed, in both directions, and the score moved +0.26 points, which is noise (see "ResNet INT8 'beating' fp32 is noise"). Dynamic INT8 made DistilBERT 1.9x (batched) to 5.3x (naive) faster than PyTorch in the same mode, for about 0.8-0.9 accuracy points, and 17 of 872 sentences changed label between batch 1 and batch 8 (see "Dynamic INT8 depends on batch-mates").
+- Static INT8 made ResNet-50 about 5x faster than PyTorch with no measurable accuracy loss: 120 of 3,925 answers differ from PyTorch's and the score moved +0.26 points (about 10 images), which is noise (see "ResNet INT8 'beating' fp32 is noise"). Dynamic INT8 made DistilBERT 1.9x (batched) to 5.3x (naive) faster than PyTorch in the same mode, for about 0.8-0.9 accuracy points, and 17 of 872 sentences changed label between batch 1 and batch 8 (see "Dynamic INT8 depends on batch-mates").
 - **Naive beat batched** in every ONNX case and for ResNet-50 on PyTorch. Only DistilBERT on PyTorch gained from batching (1.21x). The faster the model, the bigger the gap: DistilBERT INT8 naive 621.9 vs batched 272.3 req/s. Possible reasons, **not tested**: one call spread over 10 threads scales worse than 10 one-thread calls side by side; a DistilBERT batch pads every sentence to the longest one, so it does work one-at-a-time does not; dynamic INT8 recomputes its scales for each batch over that padded tensor.
 - With spinning off, PyTorch batched / naive is 0.93x for ResNet-50 (Phase 2 measured 0.79x with spinning on) and 1.21x for DistilBERT (Phase 2: 1.25x). Part 4's numbers are superseded for this comparison.
-- Background processes (mostly a WMI provider, likely polled by a hardware-monitoring app, plus Defender) used about 3-4 cores in every run. That is steady, so the comparisons are fair, but absolute numbers on a clean machine would probably be higher.
+- Background processes (mostly a WMI provider, likely polled by a hardware-monitoring app, plus Defender) used 2.3-4.1 cores (median 3.2) in every valid run. That is steady, so the comparisons are fair, but absolute numbers on a clean machine would probably be higher.
 
 **In simple words:** The faster stove (ONNX Runtime) cooked the same dishes, exactly the same, about twice as fast for photos and a bit faster for text. Rounded ingredients (INT8) were the big win: the photo kitchen served about five times as many customers as the original and got the same answers as often. The text kitchen got two to five times faster but made a few more mistakes, and a few of its answers depended on what else was on the tray. And the surprise: with these fast stoves, cooking one order at a time on ten small burners beat grouping eight orders onto one big burner. I have guesses why, but I have not tested them.
 
@@ -559,7 +559,7 @@ Every `/admin/*` route sits on one `APIRouter` whose dependency checks the token
 
 ### Results: five live swaps under load, 0 failed requests
 
-Setup (`scripts/run_swap.py`): batched ResNet-50 server starting on PyTorch, the shipped limits (queue 64, 2 s queue timeout), cache off, 30 closed-loop users for 90 s, server on cores 0-9, Locust on 10-11. First a control run with no swaps, to show the load alone fails nothing; then the same load with a swap every 15 s. 30 users, not 50, because at about 28 req/s 50 users would already queue for about 1.9 s, at the edge of the timeout.
+Setup (`scripts/run_swap.py`): batched ResNet-50 server starting on PyTorch, the shipped limits (queue 64, 2 s queue timeout), cache off, 30 closed-loop users for 90 s, server on cores 0-9, Locust on 10-11. First a control run with no swaps, to show the load alone fails nothing; then the same load with a swap every 15 s. 30 users, not 50, because at about 28 req/s 50 users already wait about 1.8 s per request (p95 2.0 s in the Experiment 3 table), at the edge of the 2 s timeout.
 
 | run | swaps | requests | failed | req/s | max gap in Locust history |
 |---|---|---|---|---|---|
@@ -595,8 +595,8 @@ What it shows: every swap succeeded, each took under a second from the call to t
 - **"Why check for a full queue before preprocessing, and why check again?"** So a 429 doesn't pay for decoding or tokenizing. Preprocessing runs in a thread and the queue can fill meanwhile, so `put_nowait` in `submit` stays the real check.
 - **"Did shedding before preprocessing help?"** Not clearly: DistilBERT 200/s went from 67.6 and 83.5 to 83.4 and 86.3. Two runs each, overlapping ranges, so I don't claim it.
 - **"Any benchmark surprises?"** `--limit-concurrency` counts idle keep-alive connections (4,402 of 7,000 requests got Uvicorn 503s at 512), and a 5 s keep-alive equal to the users' 5 s send period caused connection resets; fixed with 4096 and `--timeout-keep-alive 30`.
-- **"What did ONNX Runtime and INT8 buy you?"** On this laptop CPU, 50 users: static INT8 made ResNet-50 about 5x faster than PyTorch (141.7 vs 27.9 req/s batched) with no measurable accuracy loss on Imagenette (87.44% vs 87.18%, within noise). ONNX fp32 alone was about 1.8x for ResNet-50 with identical answers.
+- **"What did ONNX Runtime and INT8 buy you?"** On this laptop CPU, 50 users: static INT8 made ResNet-50 about 5x faster than PyTorch (141.7 vs 27.9 req/s batched) with no measurable accuracy loss on Imagenette (87.44% vs 87.18%, within noise; calibrated on the same 10 classes it was tested on, so general traffic may lose more). ONNX fp32 alone was about 1.8x for ResNet-50 with identical answers.
 - **"Any accuracy cost?"** Dynamic INT8 cost DistilBERT about 0.8-0.9 points on SST-2 (90.25% / 90.14% vs 91.06%), and because its scales are computed per batch, 17 of 872 sentences changed label between batch 1 and batch 8. Static INT8 has fixed scales and changed none.
-- **"Biggest surprise?"** With fast models, batching lost on CPU: DistilBERT INT8 served 622 req/s one request at a time on 1 thread each, against 272 req/s in batches of 8 on 10 threads (same laptop, 50 users). I have hypotheses (thread scaling, padding to the longest sentence, per-batch INT8 scales) but haven't tested them.
+- **"Biggest surprise?"** With fast models, batching lost on CPU: DistilBERT INT8 served 622 req/s unbatched (each request its own 1-thread call, many in parallel), against 272 req/s in batches of 8 on 10 threads (same laptop, 50 users). I have hypotheses (thread scaling, padding to the longest sentence, per-batch INT8 scales) but haven't tested them.
 - **"Can you swap models live?"** Yes: five swaps (fp32, INT8, PyTorch) every 15 s under 30-user load, each 0.17-0.79 s, 0 failed requests out of 6,737. The swap happens between batches, so a batch never mixes versions.
-- **"How did you know a benchmark run was bad?"** Its numbers contradicted each other: 12 req/s with a 340 ms median at 50 users should be about 140 req/s. The laptop had entered Modern Standby for 6.5 minutes mid-run; the scripts now keep it awake and discard any run with a gap in Locust's history.
+- **"How did you know a benchmark run was bad?"** Its numbers contradicted each other: 12 req/s with a 340 ms median at 50 users should be about 140 req/s. The laptop had entered Modern Standby for 6.5 minutes mid-run; the scripts now keep it awake and discard any run with a gap over 3 s in Locust's per-second history.
