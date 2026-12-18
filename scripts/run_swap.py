@@ -10,7 +10,8 @@ repeated on every row. Swapping stops at the first swap that is not 200.
 --control runs the same load with no swaps and writes results/swap_control.csv (one totals row). Run --control
 first, then the swap run: both must show 0 failed requests. A control with failures means the load itself is too
 much for the 2 s timeout (lower --users), so failures in the swap run could not be blamed on the swaps.
-Exits non-zero if any request failed, Locust made no requests, or any swap was not 200 (or none ran).
+Exits non-zero if any request failed, Locust made no requests, or any swap was not 200 (or none ran), or if the
+machine froze (max_gap_s: a gap over 3 s in Locust's per-second stats history); a frozen run is invalid, rerun it.
 
 Needs models/resnet50/onnx-fp32 and onnx-int8 from scripts.export_onnx.
 Usage: uv run python -m scripts.run_swap [--control] [--users 30] [--seconds 90] [--every 15] [--server-cores 0-9] [--locust-cores 10-11]
@@ -29,11 +30,11 @@ import urllib.request
 import psutil
 
 from app.models.registry import versions
-from scripts.run_baseline import RAW, ROOT, URL, locust, machine, parse_cores, parse_stats, preflight, start_server
+from scripts.run_baseline import RAW, ROOT, URL, locust, machine, max_gap_s, parse_cores, parse_stats, preflight, start_server
 
 CYCLE = ("onnx-fp32", "onnx-int8", "torch")  # the server starts on torch
 FIELDS = ["t_s", "version", "status", "duration_s", "error", "requests", "failures", "req_per_s", "p50_ms", "p95_ms",
-          "p99_ms", "users", "seconds", "server_cores", "locust_cores", "commit"]
+          "p99_ms", "users", "seconds", "server_cores", "locust_cores", "commit", "max_gap_s"]
 
 
 def activate(token: str, version: str) -> tuple[int, float, str]:
@@ -108,13 +109,16 @@ def main():
     if not stats.exists():
         raise SystemExit("Locust wrote no stats: it did not run")
     totals = {"requests": request_count(stats), **parse_stats(stats), "users": users, "seconds": seconds,
-              "server_cores": server_cores, "locust_cores": locust_cores, "commit": machine()["commit"]}
+              "server_cores": server_cores, "locust_cores": locust_cores, "commit": machine()["commit"],
+              "max_gap_s": max_gap_s(RAW / f"{name}_stats_history.csv")}
     with open(ROOT / "results" / f"{name}.csv", "w", newline="") as f:
         w = csv.DictWriter(f, FIELDS, extrasaction="ignore")
         w.writeheader()
         w.writerows([{**s, **totals} for s in swaps] if not control else [totals])
     bad = [s for s in swaps if s["status"] != 200]
     print(f"{totals['requests']} requests, {totals['failures']} failed; {len(swaps)} swaps, {len(bad)} not 200", flush=True)
+    if totals["max_gap_s"] > 3:  # a frozen machine shows up as timeouts and failed swaps, so no verdict at all
+        raise SystemExit(f"machine froze for {totals['max_gap_s']} s during the run (no Locust stats): invalid, rerun")
     sys.exit(1 if not totals["requests"] or totals["failures"] or bad or (not control and not swaps) else 0)
 
 

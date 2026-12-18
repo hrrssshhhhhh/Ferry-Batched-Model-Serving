@@ -485,6 +485,12 @@ When a thread pool finishes a batch, its threads do not sleep right away: by def
 
 **In simple words:** Between orders, the cooks paced in place next to the burners instead of stepping aside, so the prep cooks who unwrap the ingredients could not get to a burner. The kitchen looked flat out but served few dishes. Telling the cooks to step aside when idle made the same kitchen serve several times more.
 
+### The machine went to sleep mid-benchmark
+
+One unattended `run_onnx.py` run reported 12 req/s with a 340 ms median at 50 closed-loop users. Those two numbers cannot both be true: 50 users each waiting ~0.34 s per request would make about 140 req/s. Locust's per-second stats history (`*_stats_history.csv`) had no rows from t=35 s to t=425 s, and one request took 390 s. The Windows System log showed Kernel-Power 506 ("entering Modern Standby") and 507 ("exiting") at exactly those times: the laptop's power plan sleeps after 10 minutes without user input, even on AC, and that froze the whole machine, server and Locust included. An earlier "stalled" benchmark was most likely the same. The fix: `preflight()` now calls `keep_awake()`, which asks Windows (`SetThreadExecutionState`) not to sleep while the script runs, with no admin rights and no permanent settings change; and `max_gap_s` reads the largest gap in the stats history, so a run with a gap over 3 s is discarded and repeated (`run_onnx.py`) or fails (`run_swap.py`). The lesson: a number that contradicts another number from the same run is a measurement bug, not a result.
+
+**In simple words:** The stopwatch said the kitchen served very few dishes, yet each dish was quick. That cannot both be true, and it turned out the whole building had dozed off for six minutes in the middle of the timing. Now the building is told to stay awake, and any timing with a hole in it is thrown away and done again.
+
 ---
 
 ## Part 6b · Phase 4 (chunk B): model registry and live swap
