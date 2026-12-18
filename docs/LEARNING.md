@@ -441,7 +441,7 @@ The plan said to use Hugging Face Optimum for DistilBERT. It does not work here:
 
 ### Threads in ONNX Runtime
 
-ORT keeps its own thread pool, separate from PyTorch's. `intra_op_num_threads` is set from the same `FERRY_TORCH_THREADS` setting (10 in the benchmark, one per server core), and `inter_op_num_threads = 1` (run graph nodes one after another; the batcher already runs one batch at a time per model). The count is set explicitly for two reasons: ORT's default is one thread per physical core, which is not what the benchmark pins, and with the default ORT may pin its threads to cores itself, which could ignore the core split between server and Locust. Each ORT session has its own pool, so the two loaded models have two pools of 10; only one model is under load in each benchmark run.
+ORT keeps its own thread pool, separate from PyTorch's. `intra_op_num_threads` is set from the same `FERRY_TORCH_THREADS` setting (10 in the benchmark, one per server core), and `inter_op_num_threads = 1` (run graph nodes one after another; the batcher already runs one batch at a time per model). The count is set explicitly for two reasons: ORT's default is one thread per physical core, which is not what the benchmark pins, and with the default ORT may pin its threads to cores itself, which could ignore the core split between server and Locust. Each ORT session has its own pool, so the two loaded models have two pools of 10; only one model is under load in each benchmark run. `/health` reports the count ORT actually got as `ort_threads` (null on the PyTorch backend).
 
 **In simple words:** The new stove brings its own cooks. I told it exactly how many (10, one per burner I gave the server) so it doesn't hire extra cooks who'd fight for the same burners, or wander over to the load tester's burners.
 
@@ -457,9 +457,27 @@ Both go through ORT's `quant_pre_process` first (shape inference and graph clean
 
 ### How the accuracy check works (`scripts/check_accuracy.py`)
 
-Labelled data, downloaded by `scripts/fetch_eval_data.py` into `data/` (gitignored): Imagenette validation (3,925 images from 10 ImageNet classes; ImageNet-val itself is gated) and SST-2 validation (872 sentences). Every backend runs the server's own `preprocess` and `predict` in batches of 32. Reported per backend: top-1 accuracy (for ResNet over all 1,000 classes, so confusing a tench with any other fish counts as wrong), how often its top-1 agrees with PyTorch's, and the largest logit difference from PyTorch. Agreement is the more sensitive number: two backends can have the same accuracy while getting different images right.
+Labelled data, downloaded by `scripts/fetch_eval_data.py` into `data/` (gitignored): Imagenette validation (3,925 images from 10 ImageNet classes; ImageNet-val itself is gated) and SST-2 validation (872 sentences). Every backend runs the server's own `preprocess` and `predict`, at batch 1 and at batch 8 (the server's largest batch). Reported per backend and batch size: top-1 accuracy (for ResNet over all 1,000 classes, so confusing a tench with any other fish counts as wrong), how often its top-1 agrees with PyTorch's at the same batch size (as a rate and as a count), the largest logit difference from PyTorch, and how many answers changed compared with the same backend at batch 1. Agreement is the more sensitive number: two backends can have the same accuracy while getting different images right. The first run used batches of 32, which the server never forms; the INT8 numbers are being re-measured at batch 1 and 8 and are not final yet.
 
 **In simple words:** I gave each kitchen the same 3,925 photos and 872 sentences with known answers, and counted correct answers. I also counted how often each one gave the same answer as the original kitchen, which shows changes even when the total score happens to stay the same.
+
+### Dynamic INT8 depends on batch-mates
+
+ORT's dynamic quantization (`DynamicQuantizeLinear`) computes one activation scale and zero point for the whole input tensor of each MatMul, and that tensor holds every sentence in the batch, padding included. So a sentence's INT8 logits depend on which other sentences share its batch, and in rare borderline cases its label can flip. Static INT8 (ResNet) uses fixed scales from calibration, so it does not have this effect. That is why accuracy is now reported at batch 1 (no batch-mates) and batch 8, with a column counting answers that changed between the two.
+
+**In simple words:** For the text model, the measuring cup is resized for each tray of orders, based on the biggest item on the tray. The same sentence can be measured a bit differently depending on what else is on its tray, so I now check it alone and on a full tray of 8.
+
+### ResNet INT8 "beating" fp32 is noise
+
+In the first run, ResNet-50 INT8 scored 0.8744 against 0.8718 for fp32. That is about 10 images out of 3,925, while roughly 120 answers flipped between the two in both directions, so it is noise, not a gain. Also, the 100 calibration images and the test images come from the same 10 Imagenette classes, which flatters static INT8: the loss on general 1,000-class traffic may be larger than this check shows.
+
+**In simple words:** The rounded kitchen got 10 more dishes right out of almost 4,000, but it also changed about 120 answers each way. That is a coin toss, not an improvement. And I tuned its measuring cups on the same 10 kinds of dish I tested on, so on the full menu it could do worse.
+
+### A manifest per export (`manifest.json`)
+
+Each exported file sits in `models/<name>/<version>/` (`onnx-fp32`, `onnx-int8`) next to a `manifest.json` with the source weights it came from (the PyTorch model's `version`: the torchvision weights name or the Hugging Face model id), the precision and the opset. On load, the backend refuses an export whose source differs from the weights the code loads now ("stale export"), before opening a session, and builds its `version` string from the source and the folder name. Without this, an update to torchvision's `DEFAULT` weights or to `MODEL_ID` would leave an old `.onnx` quietly serving answers from other weights under a new name. The folder layout and manifest are also what the model registry (Phase 4 chunk B, `POST /admin/models/{name}/activate/{version}`) will read.
+
+**In simple words:** Every written-down recipe now carries a label saying which original recipe it was copied from. If the original changes, the kitchen refuses the old copy instead of cooking from it, and the label is how the menu board will later know which versions exist.
 
 ---
 
