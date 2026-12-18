@@ -143,13 +143,15 @@ Seven phases, each ending with something that works and a commit on GitHub. Do t
 
 ### Phase 4 — Faster models + live model swap (weeks 4–5)
 
-- [ ] Export ResNet-50 to ONNX with `torch.onnx.export` and DistilBERT with Hugging Face Optimum. Keep the batch dimension dynamic: use `dynamic_axes` with the classic exporter, or `dynamic_shapes` with `dynamo=True`; pick one exporter and stick with it
-- [ ] Add an ONNX Runtime backend behind the same Model interface
-- [ ] INT8 quantization: dynamic for DistilBERT, static (with about 100 calibration images) for ResNet-50
-- [ ] Check accuracy loss on a small labelled sample: Imagenette or ImageNet-V2 for ResNet-50 (ImageNet-val itself is gated), SST-2 validation for DistilBERT
-- [ ] Model registry: `models/<name>/<version>/`; endpoint `POST /admin/models/{name}/activate/{version}` loads the new version in the background, then switches with no dropped requests. Swap the model reference only between batches, so in-flight batches finish on the old version, then free the old model. Protect every `/admin/*` route with a secret token (from an environment variable, never committed) before anything goes public
+- [x] Export ResNet-50 to ONNX with `torch.onnx.export` and DistilBERT with Hugging Face Optimum. Keep the batch dimension dynamic: use `dynamic_axes` with the classic exporter, or `dynamic_shapes` with `dynamo=True`; pick one exporter and stick with it
+- [x] Add an ONNX Runtime backend behind the same Model interface
+- [x] INT8 quantization: dynamic for DistilBERT, static (with about 100 calibration images) for ResNet-50
+- [x] Check accuracy loss on a small labelled sample: Imagenette or ImageNet-V2 for ResNet-50 (ImageNet-val itself is gated), SST-2 validation for DistilBERT
+- [x] Model registry: `models/<name>/<version>/`; endpoint `POST /admin/models/{name}/activate/{version}` loads the new version in the background, then switches with no dropped requests. Swap the model reference only between batches, so in-flight batches finish on the old version, then free the old model. Protect every `/admin/*` route with a secret token (from an environment variable, never committed) before anything goes public
 
 **Done when:** you have a table of PyTorch vs ONNX vs INT8 speed and accuracy, and a swap during a load test shows 0 failed requests.
+
+Met: speed and accuracy tables in `results/README.md`, "Phase 4: PyTorch vs ONNX vs INT8"; the swap test (5 swaps under load, 0 failed of 6,737 requests) in the same section. Deviation: both models exported with `torch.onnx.export(dynamo=True)`, not Optimum (see docs/LEARNING.md, "Exporting").
 
 ### Phase 5 — Monitoring + Docker (week 6)
 

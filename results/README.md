@@ -28,6 +28,8 @@ Same settings, core split and warm-up/measure lengths as the table, same session
 
 What this shows, and no more: on this CPU, with these settings, batching is about 20% slower than the tuned unbatched server for ResNet-50 and about 25% faster (p95 about 0.45 s vs 0.52 s) for DistilBERT at 50 users. The "Done when" target (clearly higher than baseline at 50+ users) is met only modestly for DistilBERT and not met for ResNet-50. A likely reason for ResNet (not tested): 10 independent one-thread requests already keep all 10 server cores busy, while one batched call spreads a batch over 10 intra-op threads, which scales less efficiently. For DistilBERT, short sentences give small matrix multiplies that gain from being grouped.
 
+Superseded for the batched-vs-naive comparison: these repeats ran with thread spin-waiting on (the default then), which slowed batched mode (docs/LEARNING.md, "Thread spin-waiting"). The Phase 4 runs below, with spinning off and both modes in the same session, measured PyTorch batched / naive at 0.93x for ResNet-50 (27.9 vs 29.9 req/s) and 1.21x for DistilBERT (142.7 vs 118.2). Use those; this section is kept as recorded.
+
 The single-run table above is therefore unreliable in its tuned-naive column: it recorded 18.9 (ResNet) and 80.9 (DistilBERT) at 50 users, while the repeats measured 28.5 and 112. The earlier "1.8x" DistilBERT and "0.90x" ResNet ratios came from those low values and should not be quoted. `baseline_threads1.csv` should be re-recorded before it is used as the Experiment 1 baseline (not done here).
 
 Settings probe (ResNet-50, 50 users, one run each): batch 16 / wait 10 ms gave 24.8 req/s and batch 4 / wait 5 ms gave 24.6 req/s, versus 17.0 for batch 8 / wait 5 ms in the main run. Given the repeats (batch 8 / wait 5 ms: 22.0-23.6), those probes are within normal spread and show no better setting.
@@ -114,3 +116,73 @@ What this shows, and no more:
 - Over the 6 cache-on runs (25,096 measured requests plus warm-ups), 1 Redis `get` timed out (over 0.5 s), during a DistilBERT warm-up, and was served as a miss, as designed (`results/raw/cache_run.log`).
 - Docker Desktop's visible processes used about 42% of one core during DistilBERT cache-on runs (about 9% with the cache off). That CPU is not pinned away from the benchmark cores, so it may take CPU from the server during cache-on runs (see the miss rate above).
 - Before this run the default `FERRY_REDIS_URL` was `redis://localhost:6379/0`. On this Windows machine `localhost` tries IPv6 `::1` first and took about 2 s to fall back to 127.0.0.1, longer than the 0.5 s timeout, so every cache call failed open (a 15 s smoke test: 0 hits, every request about 1.1 s). The default is now `redis://127.0.0.1:6379/0` (9159c2c). The fakeredis tests could not catch this.
+
+## Phase 4: PyTorch vs ONNX vs INT8 (`onnx.csv`, `onnx_naive.csv`, `onnx_rerun.csv`, `accuracy.csv`)
+
+Settings: ResNet-50 and DistilBERT, 50 closed-loop users, server on cores 0-9, Locust on 10-11, 30 s warm-up discarded, 60 s measured, cache off, Phase 1-2 queue settings, a fresh server per run, 3 runs per point with the backend order rotated each repeat, on AC. Batched = batch 8, wait 5 ms, 10 inference threads; naive = one request at a time, 1 inference thread. Thread spin-waiting off in every run (ORT `allow_spinning=0`, `OMP_WAIT_POLICY=PASSIVE`, recorded as `omp_wait_policy`). ONNX Runtime 1.32.0. Backends: `torch` (PyTorch eager), `onnx` (ONNX Runtime fp32), `onnx-int8` (static INT8 for ResNet-50, dynamic INT8 for DistilBERT). Batched and naive passes at commit 3f1f770, the one re-run at c362f0f; each row records its commit and the export's `onnx_sha`.
+
+Speed, medians of 3 runs (all runs in the CSVs). Ratio = req/s median / PyTorch batched median for the same model.
+
+| model | backend | mode | req/s median (min-max) | p95 median (ms) | vs PyTorch batched |
+|---|---|---|---|---|---|
+| resnet50 | torch | batched | 27.9 (26.5-28.6) | 2,000 | 1.00x |
+| resnet50 | torch | naive | 29.9 (29.7-29.9) | 2,200 | 1.07x |
+| resnet50 | onnx | batched | 51.0 (48.3-52.8) | 1,100 | 1.83x |
+| resnet50 | onnx | naive | 55.8 (55.4-55.9) | 1,300 | 2.00x |
+| resnet50 | onnx-int8 | batched | 141.7 (140.7-142.5) * | 400 | 5.07x |
+| resnet50 | onnx-int8 | naive | 162.8 (160.3-165.4) | 480 | 5.82x |
+| distilbert | torch | batched | 142.7 (135.9-143.3) | 420 | 1.00x |
+| distilbert | torch | naive | 118.2 (114.2-119.1) | 500 | 0.83x |
+| distilbert | onnx | batched | 152.8 (141.3-153.8) | 400 | 1.07x |
+| distilbert | onnx | naive | 181.4 (181.3-181.6) | 490 | 1.27x |
+| distilbert | onnx-int8 | batched | 272.3 (258.5-306.2) | 240 | 1.91x |
+| distilbert | onnx-int8 | naive | 621.9 (619.1-631.8) | 98 | 4.36x |
+
+\* Includes the re-run in `onnx_rerun.csv` in place of an invalid run (below). No request failed in any run.
+
+Naive / batched for the same backend: ResNet-50 1.07x (torch), 1.09x (onnx), 1.15x (onnx-int8); DistilBERT 0.83x (torch), 1.19x (onnx), 2.28x (onnx-int8).
+
+Invalid run, replaced: `onnx.csv` row resnet50 / onnx-int8 / batched / run 2 (12.01 req/s) is invalid and kept only as recorded. The laptop entered Windows Modern Standby from 15:48:45 to 15:55:20 (System log, Kernel-Power 506/507): Locust's per-second history for that run has a 390 s gap and its slowest request took 390 s, while its p50 of 340 ms implies about 140 req/s at 50 users. It was re-run with the fixed script (keep-awake plus gap check) as `onnx_rerun.csv`: 141.7 req/s, `max_gap_s` 2. The batched pass ran before the gap check existed (no `max_gap_s` column); every measured stats history of the batched and naive passes was checked afterwards, and only that run had a gap over 2 s. See docs/LEARNING.md, "The machine went to sleep mid-benchmark".
+
+Background CPU: other processes used 2.3-4.1 cores (median 3.2) during the valid runs (`other_cpu_cores`; the frozen run shows 0.35). Most of it was the WMI CIMWin32 provider (`WmiPrvSE`, about 1.9 cores, appearing only under load, likely polled by a hardware-monitoring app), plus Defender and System. It was steady across runs, so the comparisons are fair, but absolute req/s are probably lower than on a clean machine, since that CPU is not pinned away from the server cores.
+
+Accuracy (`accuracy.csv`; Imagenette validation, 3,925 images, top-1 over all 1,000 classes; SST-2 validation, 872 sentences; each backend through the server's own preprocess and predict at batch 1 and 8):
+
+| model | backend | top-1 batch 1 | top-1 batch 8 | answers differing from PyTorch (b1 / b8) | answers changed b1 -> b8 |
+|---|---|---|---|---|---|
+| resnet50 | torch | 87.18% | 87.18% | - | 0 |
+| resnet50 | onnx (fp32) | 87.18% | 87.18% | 0 / 0 (max logit diff 0.0) | 0 |
+| resnet50 | onnx-int8 (static) | 87.44% | 87.44% | 120 / 120 | 0 |
+| distilbert | torch | 91.06% | 91.06% | - | 0 |
+| distilbert | onnx (fp32) | 91.06% | 91.06% | 0 / 0 (max logit diff 0.0) | 0 |
+| distilbert | onnx-int8 (dynamic) | 90.25% | 90.14% | 19 / 20 | 17 |
+
+Swap test (`swap_control.csv`, `swap.csv`): batched ResNet-50 server starting on `torch`, the shipped limits (queue 64, queue timeout 2 s), cache off, 30 closed-loop users for 90 s (no warm-up; 30 users rather than 50 so that the no-swap load stays clear of the 2 s timeout), same cores as above, commit c362f0f. The swap run calls `POST /admin/models/resnet50/activate/{version}` every 15 s.
+
+| run | swaps (time s: version, duration s) | swap status | requests | failed | req/s | p50 / p95 (ms) | max gap (s) |
+|---|---|---|---|---|---|---|---|
+| control (no swaps) | - | - | 2,540 | 0 | 28.3 | 1,100 / 1,200 | 2 |
+| swap | 15.5: onnx-fp32, 0.49; 30.2: onnx-int8, 0.17; 45.8: torch, 0.79; 60.4: onnx-fp32, 0.41; 75.2: onnx-int8, 0.20 | all 200 | 6,737 | 0 | 75.0 | 220 / 1,100 | 1 |
+
+Req/s and latency differ between the two runs because the swap run spent about two thirds of its 90 s on the faster ONNX versions (about 30 s each on torch, onnx-fp32 and onnx-int8), not because swapping speeds anything up. The control is there to show the load itself causes no failures, so a failure in the swap run could be blamed on a swap.
+
+What this shows, and no more:
+- On this laptop CPU, at 50 users, ONNX Runtime fp32 was about 1.8-2.0x PyTorch for ResNet-50 and about 1.1-1.3x for DistilBERT, with identical answers on both test sets. INT8 was the big step: ResNet-50 static INT8 about 5x PyTorch (141.7 batched, 162.8 naive vs 27.9 PyTorch batched) with no measurable accuracy loss on Imagenette (87.44% vs 87.18%; 120 of 3,925 answers differ in both directions, so the +0.26 points is noise), and DistilBERT dynamic INT8 1.9x batched and 4.4x naive, at a cost of about 0.8-0.9 accuracy points on SST-2.
+- Batching did not help on CPU here except for DistilBERT on PyTorch (1.21x over naive). For every ONNX case and for ResNet-50 on PyTorch, 10 independent one-thread requests beat one batch of 8 on 10 threads, and the gap grows as the model gets faster: DistilBERT INT8 naive 621.9 vs batched 272.3 req/s (2.28x), with p95 98 vs 240 ms. Possible reasons, none tested: one call over 10 intra-op threads scales worse than 10 one-thread calls; DistilBERT batches pad every sentence to the longest one in the batch, so a batch does extra work that one-at-a-time does not; dynamic INT8 computes its activation scales per batch over the padded tensor. The batched DistilBERT INT8 runs also spread widely (258.5-306.2).
+- The Phase 2 conclusion (batching 0.79x for ResNet-50, 1.25x for DistilBERT, `repeats_50users.csv`) was measured with spin-waiting on, in another session; with spinning off, PyTorch batched / naive is 0.93x for ResNet-50 and 1.21x for DistilBERT. Batching is still slower than the tuned naive server for ResNet-50, by less.
+- Dynamic INT8 makes a DistilBERT answer depend on its batch-mates: 17 of 872 sentences changed label between batch 1 and batch 8. Static INT8 (fixed scales) and fp32 changed none.
+- The ResNet INT8 calibration images (100, Imagenette training split) come from the same 10 classes as the test images, so the accuracy check may flatter static INT8; loss on general 1,000-class traffic was not measured.
+- Five live swaps under load (fp32 -> INT8 -> PyTorch -> fp32 -> INT8), each 0.17-0.79 s from call to switch, with 0 failed requests out of 6,737. This is one run of each; it shows the swap does not drop requests at this load, not that it never can.
+- All of this is one laptop CPU with 3-4 cores of background load; absolute numbers will differ elsewhere, and only 3 runs back each median.
+
+Reproduce (laptop on AC, close other apps; `run_onnx.py` takes about 40 minutes per pass):
+```
+uv run python -m scripts.fetch_eval_data
+uv run python -m scripts.export_onnx
+uv run python -m scripts.check_accuracy
+uv run python -m scripts.run_onnx
+uv run python -m scripts.run_onnx --mode naive --out onnx_naive.csv
+uv run python -m scripts.run_onnx --models resnet50 --backends onnx-int8 --repeats 1 --out onnx_rerun.csv
+uv run python -m scripts.run_swap --control
+uv run python -m scripts.run_swap
+```

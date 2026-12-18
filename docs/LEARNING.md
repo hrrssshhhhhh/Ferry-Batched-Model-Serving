@@ -457,7 +457,7 @@ Both go through ORT's `quant_pre_process` first (shape inference and graph clean
 
 ### How the accuracy check works (`scripts/check_accuracy.py`)
 
-Labelled data, downloaded by `scripts/fetch_eval_data.py` into `data/` (gitignored): Imagenette validation (3,925 images from 10 ImageNet classes; ImageNet-val itself is gated) and SST-2 validation (872 sentences). Every backend runs the server's own `preprocess` and `predict`, at batch 1 and at batch 8 (the server's largest batch). Reported per backend and batch size: top-1 accuracy (for ResNet over all 1,000 classes, so confusing a tench with any other fish counts as wrong), how often its top-1 agrees with PyTorch's at the same batch size (as a rate and as a count), the largest logit difference from PyTorch, and how many answers changed compared with the same backend at batch 1. Agreement is the more sensitive number: two backends can have the same accuracy while getting different images right. The first run used batches of 32, which the server never forms; the INT8 numbers are being re-measured at batch 1 and 8 and are not final yet.
+Labelled data, downloaded by `scripts/fetch_eval_data.py` into `data/` (gitignored): Imagenette validation (3,925 images from 10 ImageNet classes; ImageNet-val itself is gated) and SST-2 validation (872 sentences). Every backend runs the server's own `preprocess` and `predict`, at batch 1 and at batch 8 (the server's largest batch). Reported per backend and batch size: top-1 accuracy (for ResNet over all 1,000 classes, so confusing a tench with any other fish counts as wrong), how often its top-1 agrees with PyTorch's at the same batch size (as a rate and as a count), the largest logit difference from PyTorch, and how many answers changed compared with the same backend at batch 1. Agreement is the more sensitive number: two backends can have the same accuracy while getting different images right. The first run used batches of 32, which the server never forms; the final numbers, at batch 1 and 8, are in "Results" below.
 
 **In simple words:** I gave each kitchen the same 3,925 photos and 872 sentences with known answers, and counted correct answers. I also counted how often each one gave the same answer as the original kitchen, which shows changes even when the total score happens to stay the same.
 
@@ -491,11 +491,33 @@ One unattended `run_onnx.py` run reported 12 req/s with a 340 ms median at 50 cl
 
 **In simple words:** The stopwatch said the kitchen served very few dishes, yet each dish was quick. That cannot both be true, and it turned out the whole building had dozed off for six minutes in the middle of the timing. Now the building is told to stay awake, and any timing with a hole in it is thrown away and done again.
 
+### Results: PyTorch vs ONNX vs INT8 (Experiment 3)
+
+Setup: 50 closed-loop users, server on cores 0-9, Locust on 10-11, 30 s warm-up, 60 s measured, cache off, a fresh server per run, 3 runs per point with the backend order rotated, spin-waiting off everywhere, on AC. Batched = batch 8, wait 5 ms, 10 threads; naive = one request at a time on 1 thread. Medians of 3; full table with min-max and the accuracy table in `results/README.md`. One ResNet INT8 run was invalid (the laptop slept, see above) and was replaced by a re-run.
+
+| model | backend | batched req/s (p95 ms) | naive req/s (p95 ms) | top-1 accuracy (batch 1 / 8) |
+|---|---|---|---|---|
+| ResNet-50 | PyTorch | 27.9 (2,000) | 29.9 (2,200) | 87.18% / 87.18% |
+| ResNet-50 | ONNX fp32 | 51.0 (1,100) | 55.8 (1,300) | 87.18% / 87.18% |
+| ResNet-50 | ONNX static INT8 | 141.7 (400) | 162.8 (480) | 87.44% / 87.44% |
+| DistilBERT | PyTorch | 142.7 (420) | 118.2 (500) | 91.06% / 91.06% |
+| DistilBERT | ONNX fp32 | 152.8 (400) | 181.4 (490) | 91.06% / 91.06% |
+| DistilBERT | ONNX dynamic INT8 | 272.3 (240) | 621.9 (98) | 90.25% / 90.14% |
+
+What it shows:
+- ONNX Runtime fp32 gave exactly PyTorch's answers on both test sets and was faster: about 1.8-1.9x for ResNet-50, about 1.1-1.5x for DistilBERT (same mode).
+- Static INT8 made ResNet-50 about 5x faster than PyTorch with no measurable accuracy loss: 120 of 3,925 answers changed, in both directions, and the score moved +0.26 points, which is noise (see "ResNet INT8 'beating' fp32 is noise"). Dynamic INT8 made DistilBERT 1.9x (batched) to 5.3x (naive) faster than PyTorch in the same mode, for about 0.8-0.9 accuracy points, and 17 of 872 sentences changed label between batch 1 and batch 8 (see "Dynamic INT8 depends on batch-mates").
+- **Naive beat batched** in every ONNX case and for ResNet-50 on PyTorch. Only DistilBERT on PyTorch gained from batching (1.21x). The faster the model, the bigger the gap: DistilBERT INT8 naive 621.9 vs batched 272.3 req/s. Possible reasons, **not tested**: one call spread over 10 threads scales worse than 10 one-thread calls side by side; a DistilBERT batch pads every sentence to the longest one, so it does work one-at-a-time does not; dynamic INT8 recomputes its scales for each batch over that padded tensor.
+- With spinning off, PyTorch batched / naive is 0.93x for ResNet-50 (Phase 2 measured 0.79x with spinning on) and 1.21x for DistilBERT (Phase 2: 1.25x). Part 4's numbers are superseded for this comparison.
+- Background processes (mostly a WMI provider, likely polled by a hardware-monitoring app, plus Defender) used about 3-4 cores in every run. That is steady, so the comparisons are fair, but absolute numbers on a clean machine would probably be higher.
+
+**In simple words:** The faster stove (ONNX Runtime) cooked the same dishes, exactly the same, about twice as fast for photos and a bit faster for text. Rounded ingredients (INT8) were the big win: the photo kitchen served about five times as many customers as the original and got the same answers as often. The text kitchen got two to five times faster but made a few more mistakes, and a few of its answers depended on what else was on the tray. And the surprise: with these fast stoves, cooking one order at a time on ten small burners beat grouping eight orders onto one big burner. I have guesses why, but I have not tested them.
+
 ---
 
 ## Part 6b · Phase 4 (chunk B): model registry and live swap
 
-Change which version of a model serves traffic while the server is under load, without failing a single request. Code: `app/models/registry.py`, the `/admin` routes in `app/main.py`, `app/batcher.py`, `scripts/run_swap.py`. The swap load test has not been run yet, so there are no numbers here.
+Change which version of a model serves traffic while the server is under load, without failing a single request. Code: `app/models/registry.py`, the `/admin` routes in `app/main.py`, `app/batcher.py`, `scripts/run_swap.py`. The swap load test result is at the end of this part.
 
 **In simple words:** Changing the stove in the middle of dinner service without any customer noticing.
 
@@ -535,6 +557,19 @@ Every `/admin/*` route sits on one `APIRouter` whose dependency checks the token
 
 **In simple words:** Only someone with the key can change the stove. The lock takes the same time to say no to any wrong key, so nobody can guess the key from how long it takes. And if no key was ever cut, the door to the stove room just isn't there.
 
+### Results: five live swaps under load, 0 failed requests
+
+Setup (`scripts/run_swap.py`): batched ResNet-50 server starting on PyTorch, the shipped limits (queue 64, 2 s queue timeout), cache off, 30 closed-loop users for 90 s, server on cores 0-9, Locust on 10-11. First a control run with no swaps, to show the load alone fails nothing; then the same load with a swap every 15 s. 30 users, not 50, because at about 28 req/s 50 users would already queue for about 1.9 s, at the edge of the timeout.
+
+| run | swaps | requests | failed | req/s | max gap in Locust history |
+|---|---|---|---|---|---|
+| control | none | 2,540 | 0 | 28.3 | 2 s |
+| swap | fp32 -> INT8 -> PyTorch -> fp32 -> INT8, all HTTP 200, 0.17-0.79 s each | 6,737 | 0 | 75.0 | 1 s |
+
+What it shows: every swap succeeded, each took under a second from the call to the switch (the INT8 load is the fastest, PyTorch the slowest), and no request failed. The swap run's higher req/s is not a swap effect: it spent about two thirds of its time on the faster ONNX versions, while the control stayed on PyTorch. One run of each, at one load level.
+
+**In simple words:** During dinner service, I changed the stove five times, each in under a second, and not one customer out of 6,737 was turned away or left waiting too long.
+
 ---
 
 ## Quick interview answers (so far)
@@ -544,7 +579,7 @@ Every `/admin/*` route sits on one `APIRouter` whose dependency checks the token
 - **"Why one inference thread per model?"** Two concurrent batches would fight over the same cores; one worker using all torch threads is cleaner.
 - **"Why preprocess before queueing?"** Decoding in the batcher serialises it and makes the batcher the bottleneck.
 - **"Why p99 and not average?"** Averages hide the slow tail that real users feel.
-- **"Did batching help?"** Depends on the model and hardware: +25% for DistilBERT, −20% for ResNet-50 on CPU, with repeated runs and a tuned baseline.
+- **"Did batching help?"** Depends on the model and hardware. On this laptop CPU at 50 users, with spin-waiting off: +21% for DistilBERT on PyTorch, -7% for ResNet-50 on PyTorch, and slower in every ONNX case (DistilBERT INT8: 272 batched vs 622 req/s one-at-a-time). The Phase 2 figures (+25% / -20%) were measured with spinning on.
 - **"What went wrong along the way?"** Benchmarks invalidated by battery power and busy cores; fixed with core pinning, a preflight check, repeats and medians.
 - **"What happens when traffic exceeds capacity?"** In batched mode, a bounded queue per model (64 by default, 24 for ResNet-50 on my laptop via `FERRY_MAX_QUEUE_SIZE_RESNET50`) sheds the excess with 429 + `Retry-After`, and a 2 s queue timeout returns 504, so accepted requests stay fast instead of everyone getting slower forever.
 - **"Why not `asyncio.wait_for` for the timeout?"** It would cancel requests whose batch is already running and throw away computed results. Per-request timers are cancelled at dispatch: once dispatched, always finishes.
@@ -560,3 +595,8 @@ Every `/admin/*` route sits on one `APIRouter` whose dependency checks the token
 - **"Why check for a full queue before preprocessing, and why check again?"** So a 429 doesn't pay for decoding or tokenizing. Preprocessing runs in a thread and the queue can fill meanwhile, so `put_nowait` in `submit` stays the real check.
 - **"Did shedding before preprocessing help?"** Not clearly: DistilBERT 200/s went from 67.6 and 83.5 to 83.4 and 86.3. Two runs each, overlapping ranges, so I don't claim it.
 - **"Any benchmark surprises?"** `--limit-concurrency` counts idle keep-alive connections (4,402 of 7,000 requests got Uvicorn 503s at 512), and a 5 s keep-alive equal to the users' 5 s send period caused connection resets; fixed with 4096 and `--timeout-keep-alive 30`.
+- **"What did ONNX Runtime and INT8 buy you?"** On this laptop CPU, 50 users: static INT8 made ResNet-50 about 5x faster than PyTorch (141.7 vs 27.9 req/s batched) with no measurable accuracy loss on Imagenette (87.44% vs 87.18%, within noise). ONNX fp32 alone was about 1.8x for ResNet-50 with identical answers.
+- **"Any accuracy cost?"** Dynamic INT8 cost DistilBERT about 0.8-0.9 points on SST-2 (90.25% / 90.14% vs 91.06%), and because its scales are computed per batch, 17 of 872 sentences changed label between batch 1 and batch 8. Static INT8 has fixed scales and changed none.
+- **"Biggest surprise?"** With fast models, batching lost on CPU: DistilBERT INT8 served 622 req/s one request at a time on 1 thread each, against 272 req/s in batches of 8 on 10 threads (same laptop, 50 users). I have hypotheses (thread scaling, padding to the longest sentence, per-batch INT8 scales) but haven't tested them.
+- **"Can you swap models live?"** Yes: five swaps (fp32, INT8, PyTorch) every 15 s under 30-user load, each 0.17-0.79 s, 0 failed requests out of 6,737. The swap happens between batches, so a batch never mixes versions.
+- **"How did you know a benchmark run was bad?"** Its numbers contradicted each other: 12 req/s with a 340 ms median at 50 users should be about 140 req/s. The laptop had entered Modern Standby for 6.5 minutes mid-run; the scripts now keep it awake and discard any run with a gap in Locust's history.
