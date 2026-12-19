@@ -1,6 +1,8 @@
 import asyncio
+import gc
 import threading
 import time
+import weakref
 
 import pytest
 
@@ -255,3 +257,80 @@ def test_requests_that_expire_while_waiting_do_not_take_batch_slots():
     assert all(isinstance(r, QueueTimeout) for r in res[1:3])
     assert [r[0]["value"] for r in res[3:]] == [3, 4, 5]
     assert m.batch_sizes == [1, 3]  # not [1, 2, 1]: expired items 1, 2 must not hold slots in the batch
+
+
+def test_two_workers_run_two_batches_at_once():
+    m = EchoModel(delay=0.2)
+
+    async def main():
+        b = Batcher(m, 2, 0, workers=2)
+        b.start()
+        start = time.perf_counter()
+        out = await asyncio.gather(*(b.submit(i) for i in range(8)))
+        elapsed = time.perf_counter() - start
+        await b.stop()
+        return out, elapsed
+
+    out, elapsed = run(main())
+    assert [r for r, _, _ in out] == [{"value": i} for i in range(8)]
+    assert m.max_running == 2  # overlapped, and never more than `workers`
+    assert max(m.batch_sizes) <= 2
+    assert elapsed < 0.6  # 4 batches of 0.2 s: ~0.4 s with 2 at once, 0.8 s one at a time
+
+
+def test_stop_finishes_every_executing_batch():
+    m = EchoModel(delay=0.2)
+
+    async def main():
+        b = Batcher(m, 1, 0, workers=2)
+        b.start()
+        running = [asyncio.create_task(b.submit(i)) for i in (1, 2)]
+        await asyncio.sleep(0.05)  # items 1 and 2 both executing
+        queued = asyncio.create_task(b.submit(3))
+        await asyncio.sleep(0.02)
+        await asyncio.wait_for(b.stop(), 5)
+        return await asyncio.wait_for(asyncio.gather(*running, queued, return_exceptions=True), 5)
+
+    res = run(main())
+    assert [r[0] for r in res[:2]] == [{"value": 1}, {"value": 2}]
+    assert isinstance(res[2], BatcherStopped)
+    assert m.max_running == 2
+
+
+def test_swap_with_two_batches_executing():
+    old, new = EchoModel(delay=0.2), EchoModel()
+
+    async def main():
+        b = Batcher(old, 1, 0, workers=2)
+        b.start()
+        running = [asyncio.create_task(b.submit(i)) for i in (1, 2)]
+        await asyncio.sleep(0.05)  # both batches hold `old`
+        b.model = new
+        later = await b.submit(3)
+        first = await asyncio.gather(*running)
+        await b.stop()
+        return [m for _, _, m in first], later[2]
+
+    served_first, served_later = run(main())
+    assert served_first == [old, old] and served_later is new
+    assert old.batch_sizes == [1, 1] and new.batch_sizes == [1]
+
+
+def test_old_model_freed_after_its_batches_finish():
+    old = EchoModel(delay=0.1)
+    ref = weakref.ref(old)
+
+    async def main(b):
+        b.start()
+        running = [asyncio.create_task(b.submit(i)) for i in (1, 2)]
+        await asyncio.sleep(0.03)
+        b.model = EchoModel()
+        await asyncio.gather(*running)  # results (which hold `old`) are dropped here
+        await b.submit(3)
+        await b.stop()
+
+    b = Batcher(old, 1, 0, workers=2)
+    del old
+    run(main(b))
+    gc.collect()
+    assert ref() is None

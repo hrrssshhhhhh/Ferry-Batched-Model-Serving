@@ -20,7 +20,8 @@ class Batcher:
     """Dynamic batcher for ONE model: groups concurrent requests into one model call.
 
     A batch closes when it holds `max_batch_size` items or `max_wait_ms` has passed since its
-    first item, whichever comes first. One worker thread runs the model, so batches never overlap.
+    first item, whichever comes first. `workers` threads run the model, so at most `workers` batches overlap
+    (default 1: never).
     At most `max_queue_size` requests wait; a request not dispatched within `queue_timeout_ms` of
     entering the queue fails with QueueTimeout. Once dispatched, a request always runs to completion.
     Assigning `model` swaps models between batches: each batch reads it once when dispatched, so a running batch
@@ -28,17 +29,20 @@ class Batcher:
     """
 
     def __init__(self, model: Model, max_batch_size: int, max_wait_ms: float,
-                 max_queue_size: int = 64, queue_timeout_ms: float = 2000, on_batch=None):
+                 max_queue_size: int = 64, queue_timeout_ms: float = 2000, on_batch=None,
+                 workers: int = 1, init_worker=None):
         self.model = model
         self.on_batch = on_batch or (lambda size: None)  # called with the size of every model call
         self.max_batch_size = max_batch_size
         self.max_wait = max_wait_ms / 1000
         self.max_queue_size = max_queue_size
         self.queue_timeout = queue_timeout_ms / 1000
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"infer-{model.name}")
+        self.workers = workers
+        # init_worker runs once in each inference thread (e.g. to set its torch thread count)
+        self._pool = ThreadPoolExecutor(workers, f"infer-{model.name}", init_worker)
         self._queue: asyncio.Queue | None = None
         self._task: asyncio.Task | None = None
-        self._inflight: asyncio.Task | None = None  # the one batch currently executing
+        self._inflight: set[asyncio.Task] = set()  # batches currently executing, at most `workers`
         self._stopped = False
 
     def start(self) -> None:
@@ -46,15 +50,14 @@ class Batcher:
         self._task = asyncio.create_task(self._loop())
 
     async def stop(self) -> None:
-        """Stop collecting. A batch already executing finishes and its callers get results;
+        """Stop collecting. Batches already executing finish and their callers get results;
         everything not yet executing fails with BatcherStopped."""
         self._stopped = True
         if self._task is None:
             return
         self._task.cancel()
         await asyncio.gather(self._task, return_exceptions=True)
-        if self._inflight is not None:
-            await self._inflight
+        await asyncio.gather(*self._inflight)
         while not self._queue.empty():
             self._fail([self._queue.get_nowait()])
         self._pool.shutdown(wait=True)
@@ -104,12 +107,13 @@ class Batcher:
                             batch.append(await asyncio.wait_for(self._queue.get(), remaining))
                     except (asyncio.QueueEmpty, TimeoutError):
                         break
-                # Collecting overlapped with the previous batch running; wait for it before dispatching.
-                if self._inflight is not None:
-                    await asyncio.shield(self._inflight)  # shield: cancelling us must not cancel the batch
+                # Collecting overlapped with running batches; if every worker is busy, wait for one to finish.
+                if len(self._inflight) >= self.workers:
+                    # asyncio.wait never cancels the batches, even when we are cancelled while waiting
+                    await asyncio.wait(self._inflight, return_when=asyncio.FIRST_COMPLETED)
                     # Items may have timed out during that wait; drop them so they do not hold batch slots.
                     batch = [e for e in batch if not e[1].done()]
-                    # The model is free now: top up with whatever arrived while it was busy, so a saturated
+                    # A worker is free now: top up with whatever arrived while it was busy, so a saturated
                     # server runs full batches instead of whatever the short wait window caught.
                     while len(batch) < self.max_batch_size and not self._queue.empty():
                         e = self._queue.get_nowait()
@@ -119,7 +123,9 @@ class Batcher:
                 if live:
                     for e in live:
                         e[3].cancel()  # dispatched: no longer allowed to time out
-                    self._inflight = asyncio.create_task(self._execute(live))
+                    task = asyncio.create_task(self._execute(live))
+                    self._inflight.add(task)
+                    task.add_done_callback(self._inflight.discard)  # runs before the wait above wakes
                 batch = []
         except asyncio.CancelledError:
             self._fail(batch)  # collected but never dispatched

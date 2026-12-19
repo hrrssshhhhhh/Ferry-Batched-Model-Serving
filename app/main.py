@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import hmac
 import json
 import logging
@@ -16,7 +17,7 @@ from app.batcher import Batcher, BatcherStopped, QueueFull, QueueTimeout
 from app.cache import Cache
 from app.metrics import make_metrics
 from app.models import registry
-from app.models.base import Model, configure_torch_threads
+from app.models.base import Model, configure_torch_threads, set_thread_torch_threads
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +86,11 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
     max_wait_ms = float(os.environ.get("FERRY_MAX_WAIT_MS", "5"))
     max_queue_size = int(os.environ.get("FERRY_MAX_QUEUE_SIZE", "64"))
     queue_timeout_ms = float(os.environ.get("FERRY_QUEUE_TIMEOUT_MS", "2000"))
+    batch_workers = int(os.environ.get("FERRY_BATCH_WORKERS", "1"))  # batches that may execute at once, per model
+    if batch_workers < 1:
+        raise ValueError(f"FERRY_BATCH_WORKERS must be >= 1, got {batch_workers}")
+    if batch_workers > 1 and backend != "torch":  # an ONNX Runtime session has one intra-op pool, not one per thread
+        raise ValueError(f"FERRY_BATCH_WORKERS > 1 needs FERRY_BACKEND=torch, got {backend!r}")
     cache_on = os.environ.get("FERRY_CACHE") == "1"
     redis_url = os.environ.get("FERRY_REDIS_URL", "redis://127.0.0.1:6379/0")  # not localhost: on Windows it tries ::1 first and stalls ~2 s, past the 0.5 s timeout
     cache_ttl_s = int(os.environ.get("FERRY_CACHE_TTL_S", "3600"))
@@ -108,10 +114,12 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
         if mode == "batched":
             # FERRY_MAX_QUEUE_SIZE_<MODEL> (e.g. _RESNET50) overrides the shared bound for one model: a slow
             # model needs a smaller queue to drain within the timeout (bound ~= throughput x timeout).
+            # Each inference thread gets an equal share of the torch threads, so N batches at once use `threads` in all.
+            init_worker = functools.partial(set_thread_torch_threads, max(1, threads // batch_workers))
             app.state.batchers = {
                 n: Batcher(m, max_batch_size, max_wait_ms,
                            int(os.environ.get(f"FERRY_MAX_QUEUE_SIZE_{n.upper()}", max_queue_size)), queue_timeout_ms,
-                           mx.batch_size.labels(n).observe)
+                           mx.batch_size.labels(n).observe, batch_workers, init_worker)
                 for n, m in app.state.models.items()}
             for n, b in app.state.batchers.items():
                 b.start()
@@ -137,7 +145,7 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
                 "torch_threads": threads, "ort_threads": ort_threads, "serial": serial, "mode": mode, "cache": cache_on,
                 "omp_wait_policy": os.environ.get("OMP_WAIT_POLICY")}
         if mode == "batched":
-            body |= {"max_batch_size": max_batch_size, "max_wait_ms": max_wait_ms,
+            body |= {"max_batch_size": max_batch_size, "max_wait_ms": max_wait_ms, "batch_workers": batch_workers,
                      "max_queue_size": max_queue_size, "queue_timeout_ms": queue_timeout_ms,
                      "max_queue_sizes": {n: b.max_queue_size for n, b in request.app.state.batchers.items()}}
         return body
