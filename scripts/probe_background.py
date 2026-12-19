@@ -58,17 +58,20 @@ def main():
         names[p.pid] = p.info["name"]
     phase("idle", idle_s, False, set(), names)
     procs = [mp.Process(target=busy, args=(c,), daemon=True) for c in range(10)]
-    for p in procs:
-        p.start()
-    load_pids = {p.pid for p in procs} | {psutil.Process().pid}
-    time.sleep(2)
     try:
+        for p in procs:
+            p.start()
+        load_pids = {p.pid for p in procs} | {psutil.Process().pid}
+        time.sleep(2)
         phase("load, start/end snapshots only", load_s, False, load_pids, names)
         phase("load + process_iter sweep every 2 s", load_s, True, load_pids, names)
         phase("load, start/end snapshots only (repeat)", load_s, False, load_pids, names)
     finally:
         for p in procs:
-            p.terminate()
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            p.join(5)
     print("\nWmiPrvSE after (providers hosted):\n" + ps(
         "Get-CimInstance Win32_Process -Filter \"Name='WmiPrvSE.exe'\" | Select ProcessId,CommandLine | Format-List | Out-String"))
     print("\nWMI-Activity clients (last 200 events):\n" + ps(
