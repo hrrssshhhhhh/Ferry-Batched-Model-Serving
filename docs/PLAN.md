@@ -155,14 +155,16 @@ Met: speed and accuracy tables in `results/README.md`, "Phase 4: PyTorch vs ONNX
 
 ### Phase 5 — Monitoring + Docker (week 6)
 
-- [ ] Metrics with prometheus_client: request count by model and status, latency histogram, queue length gauge, batch size histogram, cache hit ratio
-- [ ] Expose them at `/metrics`
-- [ ] `docker-compose.yml` with four services: api, redis, prometheus, grafana. Redis gets no `ports:` entry: it stays on the internal Compose network only. Grafana's admin password comes from `.env`, never the default `admin/admin`
-- [ ] Docker image: CPU-only PyTorch (from Phase 0), and model weights downloaded at build time or into a named volume, so `docker compose up` does not download them on every start
-- [ ] Grafana dashboard (exported as JSON into the repo): p50/p95/p99 latency, req/s, queue length, batch size, errors
-- [ ] GitHub Actions: lint + pytest on every push, Docker image build. Unit tests use a tiny dummy model so CI never downloads ResNet-50 or DistilBERT; tests with the real models are marked integration and run locally
+- [x] Metrics with prometheus_client: request count by model and status, latency histogram, queue length gauge, batch size histogram, cache hit ratio
+- [x] Expose them at `/metrics`
+- [x] `docker-compose.yml` with four services: api, redis, prometheus, grafana. Redis gets no `ports:` entry: it stays on the internal Compose network only. Grafana's admin password comes from `.env`, never the default `admin/admin`
+- [x] Docker image: CPU-only PyTorch (from Phase 0), and model weights downloaded at build time or into a named volume, so `docker compose up` does not download them on every start
+- [x] Grafana dashboard (exported as JSON into the repo): p50/p95/p99 latency, req/s, queue length, batch size, errors
+- [x] GitHub Actions: lint + pytest on every push, Docker image build. Unit tests use a tiny dummy model so CI never downloads ResNet-50 or DistilBERT; tests with the real models are marked integration and run locally
 
 **Done when:** `docker compose up` on a clean machine starts everything and the dashboard moves during a Locust run.
+
+**Status (Dec 19, 2026):** end-to-end smoke test from a clean `docker compose down -v` + `build --no-cache` + `up -d` (4 min build, all four services up, api healthy, Prometheus target up, Grafana dashboard `ferry` provisioned with 7 panels). A 2-minute Locust run (20 users, both models) moved `ferry_requests_total`, the latency and batch-size histograms and `ferry_queue_length` in Prometheus; a live `distilbert` swap to `onnx-fp32` created a second `version` series; a short open-loop burst on ResNet-50 created `status="429"` (and some `504`) series. This is a laptop-in-Docker smoke test, not a benchmark; no numbers go in `results/`. PENDING: the controller's visual check that the dashboard moves in the Grafana UI, and the real GitHub Actions run.
 
 ### Phase 6 — Experiments, deploy, write-up (weeks 7–8)
 
@@ -194,8 +196,8 @@ A small web page that a recruiter or professor can open and understand in 10 sec
 
 Each item names the phase where it should be settled. Details and numbers are in `results/README.md` ("Phase 4") and `docs/LEARNING.md` (Parts 6 and 6b).
 
-- [ ] **Phase 5:** Run the server as a single uvicorn worker: live-swap state lives in one process, so with several workers an activate call reaches only one of them. Pass `FERRY_ADMIN_TOKEN` when the container starts, never in the Dockerfile or image
-- [ ] **Phase 5:** Label metrics by the version that served each request (the `version` field), not by `/health`'s `backend`, which only shows the startup backend
+- [x] **Phase 5:** Run the server as a single uvicorn worker: live-swap state lives in one process, so with several workers an activate call reaches only one of them. Pass `FERRY_ADMIN_TOKEN` when the container starts, never in the Dockerfile or image
+- [x] **Phase 5:** Label metrics by the version that served each request (the `version` field), not by `/health`'s `backend`, which only shows the startup backend
 - [ ] **Before the Phase 6 benchmarks:** Find out what uses 2.3–4.1 cores during every run (mostly `WmiPrvSE`, CIMWin32 provider, about 1.9 cores, busy only under load). Test: plain CPU load with no server and watch `WmiPrvSE`; if it rises, a monitoring app (Dell/Alienware) is reacting to load, so quit it for benchmark runs
 - [ ] **Phase 6, Experiments 1–3:** Batching loses to the naive server (1 thread per request, many in parallel) in 5 of 6 cases at 50 users; only PyTorch DistilBERT gains (1.21x). Untested hypotheses: one call over 10 threads scales worse than 10 one-thread calls; DistilBERT batches pad to the longest sentence. Try several smaller batches in parallel (for example 2–3 batch workers with 3–5 threads each)
 - [ ] **Phase 6, Experiment 1:** Re-record the naive baselines (`baseline_threads1.csv`, `baseline.csv`): they were measured with thread spin-waiting on

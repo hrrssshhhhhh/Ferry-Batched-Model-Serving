@@ -83,3 +83,28 @@ curl -X POST -H "Authorization: Bearer $FERRY_ADMIN_TOKEN" localhost:8000/admin/
 Swap load test: `uv run python -m scripts.run_swap --control` first (same load, no swaps: `results/swap_control.csv`), then `uv run python -m scripts.run_swap`, which swaps ResNet-50 through torch, onnx-fp32 and onnx-int8 every 15 s during a 90 s, 30-user Locust run against the shipped queue limits (64, 2 s timeout) and writes `results/swap.csv`. Both must show 0 failed requests; each exits non-zero if any request failed, Locust made no requests, or a swap was not 200.
 
 Overload load test: `ResnetOpenUser` / `DistilbertOpenUser` in `loadtest/locustfile.py` send one request per user every 5 s regardless of server speed (open loop; arrival rate = users / 5). Every non-200 answer is reported under its own name `"<path> [<status>]"` (`[0]` = connection error), so the plain `"<path>"` row holds only 200s. 429s are not failures, so Locust's failure count is every other non-200 plus connection errors.
+
+## Run with Docker
+
+```bash
+cp .env.example .env          # then set GRAFANA_ADMIN_PASSWORD (required) and optionally FERRY_ADMIN_TOKEN
+docker compose up -d --build
+```
+
+| Service | URL | Notes |
+|---|---|---|
+| API | http://localhost:8000 | one Uvicorn worker; `/metrics` for Prometheus |
+| Prometheus | http://localhost:9090 | scrapes the API every 5 s |
+| Grafana | http://localhost:3000 | login `admin` + your `GRAFANA_ADMIN_PASSWORD`; open the dashboard "Ferry" |
+
+Redis has no host port; only the API reaches it. The first build downloads about 2.5 GB of image layers plus the model weights, which are baked into the image, so later starts download nothing. `./models` is mounted read-only: the ONNX versions (`onnx-fp32`, `onnx-int8`) only exist if you exported them there first (see above). `FERRY_ADMIN_TOKEN` is passed at run time from `.env`, never baked into the image. `docker compose down` stops everything (add `-v` to also delete the Prometheus and Grafana data).
+
+Metrics at `GET /metrics` (`/predict` only; unknown model names and 4xx for unreadable bodies are not counted):
+
+| Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `ferry_requests_total` | counter | `model`, `version`, `status` | Predict requests by HTTP status and the version that served them |
+| `ferry_request_latency_seconds` | histogram | `model`, `version` | End-to-end request latency |
+| `ferry_queue_length` | gauge | `model` | Requests waiting in the batcher queue |
+| `ferry_batch_size` | histogram | `model` | Items per model call |
+| `ferry_cache_requests_total` | counter | `model`, `result` | Cache lookups (hit / miss) |
