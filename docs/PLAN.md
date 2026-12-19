@@ -239,7 +239,7 @@ The whole project can cost close to zero: all development and experiments run on
 2. Launch one Linux EC2 instance with at least 4 GB RAM (t3.medium, or t3.large if memory is tight; check the hourly price in the console first). A t3.micro (1 GB) cannot hold PyTorch, two models, Redis, Prometheus and Grafana. Keep the default "standard" CPU credit mode: "unlimited" bills extra for sustained load.
 3. Install Docker, clone the repo, create `.env` (admin token, Grafana password), run `docker compose up -d`.
 4. Set up HTTPS, because a page served over HTTPS from Vercel cannot call a plain-HTTP API (the browser blocks it). Add a Caddy reverse-proxy service to Compose under a `prod` profile (so local `docker compose up` still starts only the four core services; on EC2 run `docker compose --profile prod up -d`) with a free domain (DuckDNS); Caddy gets the Let's Encrypt certificate automatically. A Cloudflare Tunnel is the alternative and needs no open ports.
-5. Open only ports 80/443 (for Caddy) and SSH from your own IP in the security group. Never expose Redis or the raw API port; Grafana goes behind Caddy with a password.
+5. Open only ports 80/443 (for Caddy) and SSH from your own IP in the security group. Never expose Redis or the raw API port; Grafana goes behind Caddy with a password. Caddy must forward only `/predict/*` and `/health` (plus `/demo/*` later), never `/metrics` or `/admin/*`: `/metrics` has no auth.
 6. Run a short Locust test from your laptop against the public address and save the result.
 7. Stop or terminate the instance when you are not demoing; release any Elastic IP, because an unused one is billed.
 

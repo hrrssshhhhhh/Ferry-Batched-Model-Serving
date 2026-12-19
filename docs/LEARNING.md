@@ -616,7 +616,7 @@ The default prometheus_client registry is global: building the app twice in one 
 
 ### Docker layers and baking weights before the app code
 
-Each Dockerfile instruction makes a layer, cached while its inputs are unchanged; one changed layer invalidates everything after it. So the order is: base image, `uv sync --frozen --no-dev` (changes when dependencies change), download the model weights, and only then `COPY app`. Editing a Python file then rebuilds just the last tiny layer instead of re-downloading 2 GB of PyTorch and 100s of MB of weights. Weights are baked into the image (not downloaded at start) so a container starts offline and `docker compose up` never re-downloads them.
+Each Dockerfile instruction makes a layer, cached while its inputs are unchanged; one changed layer invalidates everything after it. So the order is: base image, `uv sync --frozen --no-dev` (changes when dependencies change), download the model weights, and only then `COPY app`. Editing a Python file then rebuilds just the last tiny layer instead of re-downloading several hundred MB of CPU-only PyTorch wheels and 100s of MB of weights. Weights are baked into the image (not downloaded at start) so a container starts offline and `docker compose up` never re-downloads them.
 
 **In simple words:** Pack the suitcase with the heavy things you never change at the bottom and the things you change daily on top, so changing a shirt does not mean unpacking the whole case.
 
