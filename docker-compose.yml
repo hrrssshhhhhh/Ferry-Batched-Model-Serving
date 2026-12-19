@@ -1,6 +1,7 @@
 services:
   api:
     build: .
+    stop_grace_period: 35s  # > uvicorn --timeout-graceful-shutdown 30
     ports: ["8000:8000"]
     environment:
       FERRY_REDIS_URL: redis://redis:6379/0
@@ -20,7 +21,7 @@ services:
     image: redis:7-alpine
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.17.0
     ports: ["9090:9090"]
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -29,7 +30,7 @@ services:
       - api
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.4.0
     ports: ["3000:3000"]
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
