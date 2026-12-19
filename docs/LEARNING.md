@@ -592,9 +592,9 @@ A counter only goes up (`ferry_requests_total`); you never read it raw, you ask 
 
 ### Why percentiles come from buckets, and why averages hide tails
 
-Prometheus cannot store every request time. It stores how many requests fell in each bucket, summed over all instances and time, and `histogram_quantile(0.99, sum by (le) (rate(..._bucket[1m])))` finds the bucket where 99% of the recent requests are below and interpolates inside it. Consequences: the answer is only as fine as the bucket edges (`.005 ... 10` s here, so a p99 between 2.5 and 5 s is a guess inside that bucket); you take `rate` first and the quantile after, so the window decides how fast the line reacts (1 m smooths, 5 s is jumpy); and you cannot average percentiles from different series, only add buckets. The mean (`_sum / _count`) is cheap but hides tails: 99 requests at 50 ms and one at 5 s average about 100 ms, while p99 shows the slow one, and users feel the slow one.
+Prometheus cannot store every request time. It stores, for each bucket, a running count of requests that fell at or below its edge, and `histogram_quantile(0.99, sum by (le) (rate(..._bucket[1m])))` finds the bucket where 99% of the recent requests are below and interpolates inside it. Consequences: the answer is only as fine as the bucket edges (`.005 ... 10` s here, so a p99 between 2.5 and 5 s is a guess inside that bucket); you take `rate` first and the quantile after, so the window decides how fast the line reacts (1 m smooths; a window shorter than two scrapes, 10 s here, returns no data); and you cannot average percentiles from different series, only add buckets. The mean (`_sum / _count`) is cheap but hides tails: 98 requests at 50 ms and two at 5 s average about 150 ms, while p99 lands in the 5 s bucket, and users feel the slow ones.
 
-**In simple words:** You cannot keep every trip's stopwatch time, only a tally of "how many trips took under 1 min, under 5 min, under 10 min". From the tally you can say "99 of 100 trips took under 5 min". An average of "about 2 min" would hide the one trip that took an hour.
+**In simple words:** You cannot keep every trip's stopwatch time, only a tally of "how many trips took under 1 min, under 5 min, under 10 min". From the tally you can say "99 of 100 trips took under 5 min". An average of "about 2 min" would hide the few trips that took an hour.
 
 ### Label cardinality: why unknown model names are not labels
 
@@ -634,7 +634,7 @@ Live-swap state (the active version and the loaded model objects) is in one proc
 
 ### The Compose network, and secrets from `.env`
 
-Compose puts all services on a private network where they reach each other by service name (`redis://redis:6379`, `api:8000`). Only the lines with `ports:` are published on the host. Redis has none, so the cache is reachable by the API but not from the laptop's network, where an open Redis with no password is a classic hole. Secrets come from a git-ignored `.env`: `${GRAFANA_ADMIN_PASSWORD:?...}` makes Compose refuse to start without one instead of falling back to `admin/admin`, and `FERRY_ADMIN_TOKEN` is injected into the container at run time, never into the image.
+Compose puts all services on a private network where they reach each other by service name (`redis://redis:6379`, `api:8000`). Only the lines with `ports:` are published on the host. Redis has none, so the cache is reachable by other containers but not from the laptop's network, where an open Redis with no password is a classic hole. Secrets come from a git-ignored `.env`: `${GRAFANA_ADMIN_PASSWORD:?...}` makes Compose refuse to start without one instead of falling back to `admin/admin`, and `FERRY_ADMIN_TOKEN` is injected into the container at run time, never into the image.
 
 **In simple words:** Redis is a room inside the building with no door to the street; only the kitchen staff can walk in. The safe's combination is on a note in the manager's pocket (`.env`), not engraved on the safe.
 

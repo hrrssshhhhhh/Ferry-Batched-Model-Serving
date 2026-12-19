@@ -97,7 +97,7 @@ docker compose up -d --build
 | Prometheus | http://localhost:9090 | scrapes the API every 5 s |
 | Grafana | http://localhost:3000 | login `admin` + your `GRAFANA_ADMIN_PASSWORD`; open the dashboard "Ferry" |
 
-Redis has no host port; only the API reaches it. The first build downloads about 2.5 GB of image layers plus the model weights, which are baked into the image, so later starts download nothing. `./models` is mounted read-only: the ONNX versions (`onnx-fp32`, `onnx-int8`) only exist if you exported them there first (see above). `FERRY_ADMIN_TOKEN` is passed at run time from `.env`, never baked into the image. `docker compose down` stops everything (add `-v` to also delete the Prometheus and Grafana data).
+Redis has no host port, so it is reachable only from other containers on the Compose network. The first build downloads about 2.5 GB of image layers plus the model weights, which are baked into the image, so later starts download nothing. `./models` is mounted read-only: the ONNX versions (`onnx-fp32`, `onnx-int8`) only exist if you exported them there first (see above). `FERRY_ADMIN_TOKEN` is passed at run time from `.env`, never baked into the image. `docker compose down` stops everything (add `-v` to also delete the Prometheus and Grafana data).
 
 Metrics at `GET /metrics` (`/predict` only; unknown model names and 4xx for unreadable bodies are not counted):
 
