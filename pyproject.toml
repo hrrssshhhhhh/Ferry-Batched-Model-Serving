@@ -40,6 +40,7 @@ dev = [
     "fakeredis>=2.41.0",
     "httpx>=0.29.0",
     "locust>=2.48.0",
+    "matplotlib>=3.11.2",
     "onnx>=1.23.2",
     "onnxscript>=0.7.2",
     "psutil>=7.2.2",

@@ -25,6 +25,7 @@ URL = "http://127.0.0.1:8000"
 MODELS = {"resnet50": "ResnetUser", "distilbert": "DistilbertUser"}
 USERS = [1, 10, 50, 100]
 WARMUP_S, MEASURE_S = 30, 60
+MAX_GAP_S, ATTEMPTS = 3, 3  # Locust logs a stats row every second; a longer gap means the machine stalled
 FIELDS = ["model", "users", "mode", "req_per_s", "p50_ms", "p95_ms", "p99_ms", "failures", "torch_threads",
           "server_cores", "locust_cores", "cpu_model", "logical_cores", "ram_gb", "commit",
           "power_plugged", "server_mode", "max_batch_size", "max_wait_ms"]
@@ -61,48 +62,124 @@ def max_gap_s(history_csv: Path) -> int:
     return max((b - a for a, b in zip(ts, ts[1:])), default=0)
 
 
-def preflight(cores: list[int]) -> bool:
+def on_ac() -> bool:
+    return (psutil.sensors_battery() or type("B", (), {"power_plugged": True})).power_plugged
+
+
+def preflight(cores: list[int], max_load: float = 15) -> bool:
     """Abort rather than record junk: must be on AC with the benchmark cores mostly idle."""
     keep_awake()
-    plugged = (psutil.sensors_battery() or type("B", (), {"power_plugged": True})).power_plugged
+    plugged = on_ac()
     load = psutil.cpu_percent(interval=10, percpu=True)
     avg = sum(load[c] for c in cores) / len(cores)
-    if not plugged or avg >= 15:
-        raise SystemExit(f"preflight failed: power_plugged={plugged}, avg load on cores {cores} = {avg:.0f}% (need AC and < 15%)")
+    if not plugged or avg >= max_load:
+        raise SystemExit(f"preflight failed: power_plugged={plugged}, avg load on cores {cores} = {avg:.0f}% "
+                         f"(need AC and < {max_load:g}%)")
     return plugged
 
 
+def cpu_seconds() -> dict[int, float]:
+    """user+system CPU-seconds per pid; processes that vanish or refuse access are skipped."""
+    out = {}
+    for p in psutil.process_iter():
+        try:
+            t = p.cpu_times()
+            out[p.pid] = t.user + t.system
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return out
+
+
+def other_cpu_cores(before: dict[int, float], after: dict[int, float], server_pids: set[int], wall_s: float) -> float:
+    """Only pids alive at both snapshots count, which drops Locust (started and finished in between); the
+    System Idle Process (pid 0) is not work. Pid reuse inside one window is ignored."""
+    return sum(max(after[p] - before[p], 0.0) for p in before.keys() & after.keys()
+               if p not in server_pids and p != 0) / wall_s
+
+
+def free_port(port: int = 8000, wait_s: int = 30) -> None:
+    """Kill a leftover Ferry server (cmdline has app.main:app) still listening on the port, else wait for it to go:
+    a stale server would answer the new one's /health and be benchmarked instead. Anything else holding the port
+    (e.g. the Docker stack) is reported, never killed."""
+    for _ in range(wait_s):
+        pids = {c.pid for c in psutil.net_connections("tcp")
+                if c.laddr and c.laddr.port == port and c.status == psutil.CONN_LISTEN}
+        if not pids:
+            return
+        for pid in pids:
+            try:
+                if "app.main:app" in " ".join(psutil.Process(pid).cmdline()):
+                    print(f"WARNING: killing leftover Ferry server pid {pid} on port {port}", flush=True)
+                    psutil.Process(pid).kill()
+            except psutil.Error:
+                pass
+        time.sleep(1)
+    names = []
+    for pid in pids:
+        try:
+            names.append(f"{pid} {psutil.Process(pid).name()}")
+        except psutil.Error:
+            names.append(str(pid))
+    raise RuntimeError(f"port {port} is held by {', '.join(names)}; stop it (e.g. docker compose down) and retry")
+
+
+def stop_server(proc) -> None:
+    """Kill the server and its whole process tree, and reap it."""
+    if proc.poll() is None:
+        try:
+            for p in psutil.Process(proc.pid).children(recursive=True):
+                p.kill()
+        except psutil.NoSuchProcess:
+            pass
+        proc.kill()
+    proc.wait(timeout=30)
+
+
 def start_server(cores: list[int], serial: bool, torch_threads: int, mode: str = "naive",
-                 max_queue: int = 100000, queue_timeout_ms: int = 600000, limit_concurrency: int = 512):
+                 max_queue: int = 100000, queue_timeout_ms: int = 600000, limit_concurrency: int = 512,
+                 backend: str | None = None, max_batch_size: int = 8, max_wait_ms: float = 5, batch_workers: int = 1):
+    """backend None keeps FERRY_BACKEND from os.environ (torch if unset)."""
+    free_port()
     env = {**os.environ, "FERRY_TORCH_THREADS": str(torch_threads), "FERRY_MODE": mode,
-           "FERRY_MAX_BATCH_SIZE": "8", "FERRY_MAX_WAIT_MS": "5",
+           "FERRY_MAX_BATCH_SIZE": str(max_batch_size), "FERRY_MAX_WAIT_MS": str(max_wait_ms),
+           "FERRY_BATCH_WORKERS": str(batch_workers),
            # Phases 1-2 were measured with an unbounded queue (ResNet p50 was 5.5 s at 100 users); keep
            # reruns comparable instead of turning them into 429/504s under the Phase 3 defaults.
            "FERRY_MAX_QUEUE_SIZE": str(max_queue), "FERRY_QUEUE_TIMEOUT_MS": str(queue_timeout_ms)}
-    env.pop("FERRY_SERIAL", None)
+    for k in ("FERRY_SERIAL", "FERRY_RATE_LIMIT_PER_MIN", "FERRY_TRUSTED_PROXY"):  # the rate limit would 429 the load
+        env.pop(k, None)
     if serial:
         env["FERRY_SERIAL"] = "1"
+    if backend:
+        env["FERRY_BACKEND"] = backend
     psutil.Process().cpu_affinity(cores)  # children inherit affinity
     proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", "8000", "--log-level", "warning",
                              # 512 is far above the <=100 closed-loop users: a safety net only. Every open
                              # connection counts, so open-loop overload runs with more users pass a higher limit.
                              "--limit-concurrency", str(limit_concurrency)],
                             cwd=ROOT, env=env)
-    for _ in range(120):
-        try:
-            return proc, json.load(urllib.request.urlopen(URL + "/health"))
-        except OSError:
-            time.sleep(1)
-    proc.kill()
-    raise RuntimeError("server did not start")
+    try:
+        for _ in range(120):
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited with code {proc.returncode} during startup")
+            try:
+                return proc, json.load(urllib.request.urlopen(URL + "/health", timeout=5))
+            except OSError:
+                time.sleep(1)
+        raise RuntimeError("server did not start")
+    except BaseException:  # Ctrl+C included: never leave a server holding the port
+        stop_server(proc)
+        raise
 
 
 def locust(user_class: str, users: int, seconds: int, prefix: Path, cores: list[int], spawn_rate: float | None = None,
-           check: bool = True):
+           check: bool = True, full_history: bool = False):
     psutil.Process().cpu_affinity(cores)
+    # the timeout only catches a hung Locust; it normally exits right after --run-time
     subprocess.run([sys.executable, "-m", "locust", "-f", "loadtest/locustfile.py", "--headless", "--host", URL,
                     "-u", str(users), "-r", str(spawn_rate or users), "--run-time", f"{seconds}s", "--csv", str(prefix),
-                    "--only-summary", user_class], cwd=ROOT, check=check)
+                    "--only-summary", *(["--csv-full-history"] if full_history else []), user_class],
+                   cwd=ROOT, check=check, timeout=seconds + 120)
 
 
 def machine() -> dict:
