@@ -1,4 +1,5 @@
-import socket
+import asyncio
+import ipaddress
 import time
 
 
@@ -16,17 +17,21 @@ class RateLimiter:
         self._trusted: set[str] = set()
         self._resolved_at = float("-inf")
 
-    def _is_trusted(self, peer: str) -> bool:
+    async def _is_trusted(self, peer: str) -> bool:
         if peer not in self._trusted and time.monotonic() - self._resolved_at > 30:  # the proxy may start after the api
             self._resolved_at = time.monotonic()
-            try:
-                self._trusted = {a[4][0] for a in socket.getaddrinfo(self.trusted_proxy, None)}
+            try:  # off the event loop: in Docker a missing name (public profile off) takes ~4 s to fail
+                self._trusted = {a[4][0] for a in await asyncio.get_running_loop().getaddrinfo(self.trusted_proxy, None)}
             except OSError:
                 self._trusted = set()
         return peer in self._trusted
 
-    def client_ip(self, peer: str, cf_ip: str | None) -> str:
-        return cf_ip.strip() if cf_ip and self.trusted_proxy and self._is_trusted(peer) else peer
+    async def client_ip(self, peer: str, cf_ip: str | None) -> str:
+        ip = cf_ip.strip() if cf_ip and self.trusted_proxy and await self._is_trusted(peer) else peer
+        try:  # an IPv6 client owns a whole /64 and can pick any address in it, so the /64 is the client
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False)) if ":" in ip else ip
+        except ValueError:
+            return ip
 
     def allow(self, ip: str) -> bool:
         window = int(time.time() // 60)

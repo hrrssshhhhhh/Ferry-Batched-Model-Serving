@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -42,13 +44,19 @@ def test_forged_cf_header_is_ignored_without_trusted_proxy(monkeypatch):
 
 def test_trusted_proxy_peer_is_keyed_by_cf_header_others_are_not():
     rl = RateLimiter(1, "localhost")
-    assert rl.client_ip("127.0.0.1", "9.9.9.9") == "9.9.9.9"
-    assert rl.client_ip("127.0.0.1", None) == "127.0.0.1"
-    assert rl.client_ip("172.30.0.9", "9.9.9.9") == "172.30.0.9"  # not the proxy: header ignored
+    assert asyncio.run(rl.client_ip("127.0.0.1", "9.9.9.9")) == "9.9.9.9"
+    assert asyncio.run(rl.client_ip("127.0.0.1", None)) == "127.0.0.1"
+    assert asyncio.run(rl.client_ip("172.30.0.9", "9.9.9.9")) == "172.30.0.9"  # not the proxy: header ignored
 
 
 def test_unresolvable_proxy_trusts_nobody():
-    assert RateLimiter(1, "no-such-host.invalid").client_ip("127.0.0.1", "9.9.9.9") == "127.0.0.1"
+    assert asyncio.run(RateLimiter(1, "no-such-host.invalid").client_ip("127.0.0.1", "9.9.9.9")) == "127.0.0.1"
+
+
+def test_ipv6_clients_are_keyed_by_their_64():
+    rl = RateLimiter(1)
+    assert asyncio.run(rl.client_ip("2001:db8:1:2::a", None)) == asyncio.run(rl.client_ip("2001:db8:1:2:ffff::b", None)) == "2001:db8:1:2::/64"
+    assert asyncio.run(rl.client_ip("2001:db8:1:3::a", None)) == "2001:db8:1:3::/64"
 
 
 def test_window_rollover_drops_old_counts(monkeypatch):

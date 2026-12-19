@@ -46,7 +46,7 @@ docker compose --profile public down
 
 ## How the client IP is found
 
-Every tunnelled request reaches the api from the `filter` container, with Cloudflare's `CF-Connecting-IP` header set to the visitor. The api believes that header only when the connection's peer is the address `FERRY_TRUSTED_PROXY` (`filter`, a Compose hostname) resolves to; any other peer, such as a direct client on port 8000, is keyed by its own address, so a forged header does nothing. The filter is reachable only from the Compose network, and Cloudflare overwrites the header at its edge.
+Every tunnelled request reaches the api from the `filter` container, with Cloudflare's `CF-Connecting-IP` header set to the visitor. The api believes that header only when the connection's peer is the address `FERRY_TRUSTED_PROXY` (`filter`, a Compose hostname) resolves to; any other peer, such as a direct client on port 8000, is keyed by its own address, so a forged header does nothing. The filter is reachable only from the Compose network, and Cloudflare sets the header at its edge (a request that sends its own `CF-Connecting-IP` through the tunnel gets a 403 from Cloudflare). IPv6 clients are keyed by their /64, since one client can pick any address in it.
 
 ## Limits
 

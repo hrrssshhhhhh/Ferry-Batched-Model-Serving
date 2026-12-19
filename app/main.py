@@ -47,7 +47,7 @@ async def read_input(model: str, request: Request):
     if m is None:
         raise HTTPException(404, f"unknown model: {model}")
     limiter = request.app.state.limiter
-    if limiter.per_min > 0 and not limiter.allow(limiter.client_ip(request.client.host, request.headers.get("cf-connecting-ip"))):
+    if limiter.per_min > 0 and not limiter.allow(await limiter.client_ip(request.client.host, request.headers.get("cf-connecting-ip"))):
         request.app.state.metrics.requests.labels(m.name, m.version, "429").inc()  # counted here: predict() never runs
         raise HTTPException(429, "rate limit exceeded, retry later", {"Retry-After": "60"})
     if m.input_kind == "file":
