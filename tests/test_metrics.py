@@ -34,7 +34,8 @@ def test_request_counts_by_status():
         assert c.post("/predict/dummy", json={"text": "x"}).status_code == 400
         assert c.post("/predict/nope", json={"text": 1}).status_code == 404
         s = scrape(c)
-    count = lambda status: s[("ferry_requests_total", (("model", "dummy"), ("status", status), ("version", "1")))]
+    def count(status):
+        return s[("ferry_requests_total", (("model", "dummy"), ("status", status), ("version", "1")))]
     assert count("200") == 2 and count("400") == 1
     assert not any(k[0] == "ferry_requests_total" and ("model", "nope") in k[1] for k in s)
     assert s[("ferry_request_latency_seconds_count", (("model", "dummy"), ("version", "1")))] == 3
@@ -75,7 +76,8 @@ def test_cache_hit_and_miss_counters(monkeypatch):
         for _ in range(2):
             c.post("/predict/dummy", json={"text": 4})
         s = scrape(c)
-    result = lambda r: s[("ferry_cache_requests_total", (("model", "dummy"), ("result", r)))]
+    def result(r):
+        return s[("ferry_cache_requests_total", (("model", "dummy"), ("result", r)))]
     assert result("miss") == 1 and result("hit") == 1
     assert s[("ferry_requests_total", (("model", "dummy"), ("status", "200"), ("version", "1")))] == 2
 
