@@ -8,6 +8,7 @@ dependencies = [
     "fastapi>=0.168.1",
     "onnxruntime>=1.32.0",
     "pillow>=13.0.0",
+    "prometheus-client>=0.27.0",
     "python-multipart>=0.0.34",
     "redis>=8.2.1",
     "torch>=2.15.0",
@@ -44,3 +45,8 @@ dev = [
     "psutil>=7.2.2",
     "pytest>=9.2.0",
 ]
+
+[tool.ruff]
+line-length = 120
+# Explicit classic set (CI pins ruff 0.17.8): ruff 0.17 widened its defaults (BLE, B, RUF...) and the code deliberately catches broad exceptions.
+lint.select = ["E4", "E7", "E9", "F"]

@@ -14,7 +14,8 @@ __pycache__/
 *.pth
 *.onnx
 *.safetensors
-/models/
+/models/*
+!/models/.gitkeep
 
 # Raw load-test dumps (keep curated CSVs/plots in results/ by naming them explicitly)
 results/raw/

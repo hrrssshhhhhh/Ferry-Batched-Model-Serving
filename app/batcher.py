@@ -28,8 +28,9 @@ class Batcher:
     """
 
     def __init__(self, model: Model, max_batch_size: int, max_wait_ms: float,
-                 max_queue_size: int = 64, queue_timeout_ms: float = 2000):
+                 max_queue_size: int = 64, queue_timeout_ms: float = 2000, on_batch=None):
         self.model = model
+        self.on_batch = on_batch or (lambda size: None)  # called with the size of every model call
         self.max_batch_size = max_batch_size
         self.max_wait = max_wait_ms / 1000
         self.max_queue_size = max_queue_size
@@ -136,6 +137,7 @@ class Batcher:
         loop = asyncio.get_running_loop()
         items = [e[0] for e in live]
         model = self.model  # read once: a swap during this batch (predict, postprocess, retries) applies to the next one
+        self.on_batch(len(items))
         try:
             results = await loop.run_in_executor(self._pool, self._run_batch, model, items)
             outcomes = [(r, len(live), model) for r in results]
@@ -145,6 +147,7 @@ class Batcher:
             else:  # find the bad item by running each alone
                 outcomes = []
                 for item in items:
+                    self.on_batch(1)
                     try:
                         outcomes.append(((await loop.run_in_executor(self._pool, self._run_batch, model, [item]))[0], 1, model))
                     except Exception as e:

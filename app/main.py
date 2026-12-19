@@ -8,10 +8,13 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from starlette.concurrency import run_in_threadpool
+from starlette.responses import Response
 
 from app.batcher import Batcher, BatcherStopped, QueueFull, QueueTimeout
 from app.cache import Cache
+from app.metrics import make_metrics
 from app.models import registry
 from app.models.base import Model, configure_torch_threads
 
@@ -107,10 +110,12 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
             # model needs a smaller queue to drain within the timeout (bound ~= throughput x timeout).
             app.state.batchers = {
                 n: Batcher(m, max_batch_size, max_wait_ms,
-                           int(os.environ.get(f"FERRY_MAX_QUEUE_SIZE_{n.upper()}", max_queue_size)), queue_timeout_ms)
+                           int(os.environ.get(f"FERRY_MAX_QUEUE_SIZE_{n.upper()}", max_queue_size)), queue_timeout_ms,
+                           mx.batch_size.labels(n).observe)
                 for n, m in app.state.models.items()}
-            for b in app.state.batchers.values():
+            for n, b in app.state.batchers.items():
                 b.start()
+                mx.queue_length.labels(n).set_function(b._queue.qsize)  # read at scrape time
         app.state.cache = Cache(redis_url, cache_ttl_s) if cache_on else None
         if app.state.cache is not None:
             await app.state.cache.check()
@@ -121,6 +126,7 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
             await app.state.cache.close()
 
     app = FastAPI(lifespan=lifespan)
+    mx = app.state.metrics = make_metrics()
 
     @app.get("/health")
     def health(request: Request):
@@ -182,16 +188,32 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
         m, raw = inp
         start = time.perf_counter()
         cache = app.state.cache
-        if cache is not None:
-            key = cache.key(m, raw)  # raw input, before preprocessing
-            hit = await cache.get(key)
-            if hit is not None:
-                return respond(m, hit, 0, start, True)  # batch_size 0: no model call ran
-        # served: the model that ran it. In batched mode a swap while the request was queued makes it differ from m.
-        result, batch_size, served = await infer(m, raw)
-        if cache is not None:
-            await cache.set(key if served is m else cache.key(served, raw), result)
-        return respond(served, result, batch_size, start, False)
+        version, status = m.version, 500  # failures before a model ran are labelled with the version active on arrival
+        try:
+            if cache is not None:
+                key = cache.key(m, raw)  # raw input, before preprocessing
+                hit = await cache.get(key)
+                mx.cache.labels(m.name, "hit" if hit is not None else "miss").inc()
+                if hit is not None:
+                    status = 200
+                    return respond(m, hit, 0, start, True)  # batch_size 0: no model call ran
+            # served: the model that ran it. In batched mode a swap while the request was queued makes it differ from m.
+            result, batch_size, served = await infer(m, raw)
+            version = served.version
+            if cache is not None:
+                await cache.set(key if served is m else cache.key(served, raw), result)
+            status = 200
+            return respond(served, result, batch_size, start, False)
+        except HTTPException as e:
+            status = e.status_code
+            raise
+        finally:
+            mx.requests.labels(m.name, version, str(status)).inc()
+            mx.latency.labels(m.name, version).observe(time.perf_counter() - start)
+
+    @app.get("/metrics", include_in_schema=False)
+    def metrics():
+        return Response(generate_latest(mx.registry), media_type=CONTENT_TYPE_LATEST)
 
     def require_admin(authorization: str | None = Header(None)):
         if admin_token is None:

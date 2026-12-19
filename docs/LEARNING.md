@@ -572,6 +572,92 @@ What it shows: every swap succeeded, each took under a second from the call to t
 
 ---
 
+## Part 7 · Phase 5: monitoring, Docker and CI
+
+Make the server observable (Prometheus metrics, a Grafana dashboard), package it so `docker compose up` starts the whole stack, and run lint, tests and an image build on every push. Code: `app/metrics.py`, `/metrics` in `app/main.py`, `Dockerfile`, `docker-compose.yml`, `monitoring/`, `.github/workflows/ci.yml`.
+
+**In simple words:** Putting a dashboard and a gauge panel on the kitchen wall, boxing the whole kitchen so it can be set up anywhere in one go, and hiring an inspector who checks every change before it is accepted.
+
+### Prometheus: pull, not push
+
+The server only keeps counters in memory and serves them as text at `GET /metrics`. A separate Prometheus server scrapes that URL on a schedule (every 5 s here) and stores each value with a timestamp. The app never knows who is watching, needs no database, and a dead app shows up as a failed scrape. Grafana is only the drawing layer: it asks Prometheus questions in PromQL and plots the answers.
+
+**In simple words:** The kitchen keeps a tally board on the wall. A clerk walks by every few seconds and copies it into a notebook; the board never has to call anyone. If the board goes blank, the clerk notices.
+
+### Counter, gauge, histogram
+
+A counter only goes up (`ferry_requests_total`); you never read it raw, you ask for `rate()` or `increase()` over a window, which also survives a restart (a drop to 0 is treated as a reset). A gauge goes up and down and is read as is (`ferry_queue_length`, set at scrape time from `queue.qsize`, so it is never stale). A histogram counts observations into fixed buckets (`le="0.1"` means "took at most 0.1 s") plus a sum and a count (`ferry_request_latency_seconds`, `ferry_batch_size`).
+
+**In simple words:** A counter is the odometer of a car, a gauge is the fuel needle, and a histogram is a set of bins where each finished trip is dropped into the bin for its duration.
+
+### Why percentiles come from buckets, and why averages hide tails
+
+Prometheus cannot store every request time. It stores, for each bucket, a running count of requests that fell at or below its edge, and `histogram_quantile(0.99, sum by (le) (rate(..._bucket[1m])))` finds the bucket where 99% of the recent requests are below and interpolates inside it. Consequences: the answer is only as fine as the bucket edges (`.005 ... 10` s here, so a p99 between 2.5 and 5 s is a guess inside that bucket); you take `rate` first and the quantile after, so the window decides how fast the line reacts (1 m smooths; a window shorter than two scrapes, 10 s here, returns no data); and you cannot average percentiles from different series, only add buckets. The mean (`_sum / _count`) is cheap but hides tails: 98 requests at 50 ms and two at 5 s average about 150 ms, while p99 lands in the 5 s bucket, and users feel the slow ones.
+
+**In simple words:** You cannot keep every trip's stopwatch time, only a tally of "how many trips took under 1 min, under 5 min, under 10 min". From the tally you can say "99 of 100 trips took under 5 min". An average of "about 2 min" would hide the few trips that took an hour.
+
+### Label cardinality: why unknown model names are not labels
+
+Every distinct label combination is its own time series in memory and on disk. `model`, `version` and `status` have a handful of values each, so a few dozen series. If a request for `/predict/anything-a-stranger-types` created a `model="anything-a-stranger-types"` series, a bot could create millions and exhaust Prometheus's memory. So the code counts only names that exist, and 404s for unknown models and 4xx raised while reading the body (before the model is even known to be valid) are not counted at all. The rule: label values must come from a small set the server controls, never from user input.
+
+**In simple words:** If the tally board gets a new column for every name a stranger shouts at the door, the board fills the whole wall. Only columns for dishes actually on the menu.
+
+### Labelling by the served version
+
+`ferry_requests_total` and the latency histogram carry `version`, taken from the model object that actually ran the request (the same value as the response's `"version"`), not from `/health`'s `backend`, which stays at the startup value after a swap. After `POST /admin/models/distilbert/activate/onnx-fp32` a second series with the new `version` appears and the old one stops growing, so the swap is visible as two lines crossing on the dashboard, and per-version latency can be compared on the same traffic.
+
+**In simple words:** Each receipt notes which stove cooked the dish, so on the wall chart you can watch the old stove's line fade and the new stove's line take over.
+
+### One registry per app, for tests
+
+The default prometheus_client registry is global: building the app twice in one process (every test does) would raise "Duplicated timeseries". `make_metrics()` creates a fresh `CollectorRegistry` plus its metrics for each app, and `/metrics` renders that registry only.
+
+**In simple words:** Each test gets its own tally board instead of all tests scribbling on one.
+
+### Docker layers and baking weights before the app code
+
+Each Dockerfile instruction makes a layer, cached while its inputs are unchanged; one changed layer invalidates everything after it. So the order is: base image, `uv sync --frozen --no-dev` (changes when dependencies change), download the model weights, and only then `COPY app`. Editing a Python file then rebuilds just the last tiny layer instead of re-downloading several hundred MB of CPU-only PyTorch wheels and 100s of MB of weights. Weights are baked into the image (not downloaded at start) so a container starts offline and `docker compose up` never re-downloads them.
+
+**In simple words:** Pack the suitcase with the heavy things you never change at the bottom and the things you change daily on top, so changing a shirt does not mean unpacking the whole case.
+
+### HF_HUB_OFFLINE and a non-root user
+
+After the weights are in the image, `HF_HUB_OFFLINE=1` stops the Hugging Face library from trying to reach the network at startup (slow retries and a hard failure on a machine without internet); a missing file is then an immediate error. The container runs as a non-root user: if someone breaks into the app they are not root inside the container, which shrinks what they can do to the mounted files and the kernel's attack surface.
+
+**In simple words:** Once the ingredients are in the pantry, the cook is told not to phone the supplier mid-service. And the cook gets a staff key, not the master key.
+
+### One uvicorn worker
+
+Live-swap state (the active version and the loaded model objects) is in one process's memory. With several workers, an activate call reaches one of them and the others keep serving the old version; the metrics would also be split across processes, and every worker would load its own copy of the models. So the image runs one worker, and the batcher and the inference thread already use all the cores.
+
+**In simple words:** One kitchen, so changing the stove changes it for everyone; two kitchens would each need their own stove changed.
+
+### The Compose network, and secrets from `.env`
+
+Compose puts all services on a private network where they reach each other by service name (`redis://redis:6379`, `api:8000`). Only the lines with `ports:` are published on the host. Redis has none, so the cache is reachable by other containers but not from the laptop's network, where an open Redis with no password is a classic hole. Secrets come from a git-ignored `.env`: `${GRAFANA_ADMIN_PASSWORD:?...}` makes Compose refuse to start without one instead of falling back to `admin/admin`, and `FERRY_ADMIN_TOKEN` is injected into the container at run time, never into the image.
+
+**In simple words:** Redis is a room inside the building with no door to the street; only the kitchen staff can walk in. The safe's combination is on a note in the manager's pocket (`.env`), not engraved on the safe.
+
+### Shutdown timing: stop_grace_period vs the graceful timeout
+
+`docker compose stop` sends SIGTERM, waits the grace period, then SIGKILL. Uvicorn on SIGTERM drains open requests for up to `--timeout-graceful-shutdown 30`. If Docker's grace period were the default 10 s, requests could be killed 20 s before Uvicorn's own deadline, so the compose file sets 35 s, just above 30.
+
+**In simple words:** Closing time is announced at 30 minutes to finish the last orders. The building manager must not cut the power after 10, so he is told to wait 35.
+
+### CI: dummy model, pinned linter, least privilege
+
+The GitHub Actions workflow runs ruff, pytest and a Docker build on every push. Unit tests use the dummy models in `tests/dummy_model.py`, so CI never downloads ResNet-50 or DistilBERT; real-model tests are marked `integration` and run locally. Ruff is pinned to an exact version so a new release cannot turn an unchanged commit red. The workflow's `GITHUB_TOKEN` gets only `contents: read`, so a compromised step cannot push code or edit the repo. `concurrency` cancels an older run when a newer commit lands on the same branch, and `uv sync --frozen` fails if the lock file is out of date instead of silently resolving new versions.
+
+**In simple words:** The inspector checks every change with a toy version of the machine, so no one waits for the real one to arrive. He uses one fixed ruler (not whatever is newest today) and is given only the keys to read the repo, not to change it.
+
+### What the end-to-end run showed (and did not)
+
+I ran the whole stack from a clean build and drove it with Locust from the host: Prometheus saw the request counters, batch sizes, latency buckets and queue length move, a live swap created a second `version` series, and an overload burst created `status="429"` series. This was a smoke test of the plumbing on a laptop in Docker, not a benchmark: no numbers from it go in the results.
+
+**In simple words:** I checked that every wire from the kitchen to the wall panel is connected and the needles move. I did not time the chefs.
+
+---
+
 ## Quick interview answers (so far)
 
 - **"Why not just use Triton or Ray Serve?"** They already do dynamic batching; I built my own to understand the mechanics, then modelled the design on theirs (size-or-timeout, max queue delay).
@@ -600,3 +686,8 @@ What it shows: every swap succeeded, each took under a second from the call to t
 - **"Biggest surprise?"** With fast models, batching lost on CPU: DistilBERT INT8 served 622 req/s unbatched (each request its own 1-thread call, many in parallel), against 272 req/s in batches of 8 on 10 threads (same laptop, 50 users). I have hypotheses (thread scaling, padding to the longest sentence, per-batch INT8 scales) but haven't tested them.
 - **"Can you swap models live?"** Yes: five swaps (fp32, INT8, PyTorch) every 15 s under 30-user load, each 0.17-0.79 s, 0 failed requests out of 6,737. The swap happens between batches, so a batch never mixes versions.
 - **"How did you know a benchmark run was bad?"** Its numbers contradicted each other: 12 req/s with a 340 ms median at 50 users should be about 140 req/s. The laptop had entered Modern Standby for 6.5 minutes mid-run; the scripts now keep it awake and discard any run with a gap over 3 s in Locust's per-second history.
+- **"How do you get p99 from Prometheus?"** Latency is a histogram: counts per bucket. `histogram_quantile(0.99, sum by (le) (rate(ferry_request_latency_seconds_bucket[1m])))` interpolates inside the bucket that holds the 99th percentile, so accuracy depends on the bucket edges. An average would hide the slow tail.
+- **"Why not label metrics by whatever model name is in the URL?"** Every label value is a new time series; user-controlled values let a client create millions and exhaust Prometheus. Labels come only from a small set the server owns (model, served version, status).
+- **"How can you see a live swap on the dashboard?"** Requests are labelled with the version that actually ran them, so after an activate call a second `version` series appears and the old one flattens, with no restart.
+- **"Why is Redis not published in Compose, and where does the Grafana password come from?"** Redis stays on the internal network (the API reaches it by service name; nothing outside can). The Grafana password comes from a git-ignored `.env`, and Compose refuses to start without it instead of using `admin/admin`.
+- **"How is the Docker image built to be fast and safe?"** Dependencies and baked model weights come before `COPY app`, so a code edit rebuilds one small layer; `HF_HUB_OFFLINE=1`, a non-root user, one uvicorn worker (swap state is per process), the admin token injected at run time, and `stop_grace_period` 35 s above uvicorn's 30 s drain.
