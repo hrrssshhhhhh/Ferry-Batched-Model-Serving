@@ -115,6 +115,8 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
             # FERRY_MAX_QUEUE_SIZE_<MODEL> (e.g. _RESNET50) overrides the shared bound for one model: a slow
             # model needs a smaller queue to drain within the timeout (bound ~= throughput x timeout).
             # Each inference thread gets an equal share of the torch threads, so N batches at once use `threads` in all.
+            # Side effect for N > 1: torch keeps the last set_num_threads process-wide too, so any thread whose first torch op
+            # comes after a worker started (preprocess and swap-load threads) runs at threads // N, not `threads`.
             init_worker = functools.partial(set_thread_torch_threads, max(1, threads // batch_workers))
             app.state.batchers = {
                 n: Batcher(m, max_batch_size, max_wait_ms,

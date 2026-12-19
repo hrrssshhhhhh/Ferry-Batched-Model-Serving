@@ -18,6 +18,7 @@ class EchoModel(Model):
 
     def __init__(self, delay=0.0):
         self.delay = delay
+        self.gate = None  # a threading.Event: predict blocks until it is set
         self.batch_sizes = []
         self.running = 0
         self.max_running = 0
@@ -36,6 +37,8 @@ class EchoModel(Model):
             self.batch_sizes.append(len(batch))
         try:
             time.sleep(self.delay)
+            if self.gate is not None:
+                self.gate.wait(5)
             if any(x < 0 for x in batch):
                 raise ValueError("bad item")
             return list(batch)
@@ -265,33 +268,42 @@ def test_two_workers_run_two_batches_at_once():
     async def main():
         b = Batcher(m, 2, 0, workers=2)
         b.start()
-        start = time.perf_counter()
         out = await asyncio.gather(*(b.submit(i) for i in range(8)))
-        elapsed = time.perf_counter() - start
         await b.stop()
-        return out, elapsed
+        return out
 
-    out, elapsed = run(main())
+    out = run(main())
     assert [r for r, _, _ in out] == [{"value": i} for i in range(8)]
     assert m.max_running == 2  # overlapped, and never more than `workers`
     assert max(m.batch_sizes) <= 2
-    assert elapsed < 0.6  # 4 batches of 0.2 s: ~0.4 s with 2 at once, 0.8 s one at a time
 
 
 def test_stop_finishes_every_executing_batch():
-    m = EchoModel(delay=0.2)
+    m = EchoModel()
+    m.gate = threading.Event()  # both batches stay executing until the test releases them: no timing race
 
     async def main():
         b = Batcher(m, 1, 0, workers=2)
         b.start()
         running = [asyncio.create_task(b.submit(i)) for i in (1, 2)]
-        await asyncio.sleep(0.05)  # items 1 and 2 both executing
+        for _ in range(500):
+            if m.running == 2:
+                break
+            await asyncio.sleep(0.01)
         queued = asyncio.create_task(b.submit(3))
         await asyncio.sleep(0.02)
-        await asyncio.wait_for(b.stop(), 5)
-        return await asyncio.wait_for(asyncio.gather(*running, queued, return_exceptions=True), 5)
+        stopping = asyncio.create_task(b.stop())
+        await asyncio.sleep(0.05)
+        waited = not stopping.done()  # stop must wait for both executing batches
+        m.gate.set()
+        await asyncio.wait_for(stopping, 5)
+        return waited, await asyncio.wait_for(asyncio.gather(*running, queued, return_exceptions=True), 5)
 
-    res = run(main())
+    try:
+        waited, res = run(main())
+    finally:
+        m.gate.set()
+    assert waited
     assert [r[0] for r in res[:2]] == [{"value": 1}, {"value": 2}]
     assert isinstance(res[2], BatcherStopped)
     assert m.max_running == 2
