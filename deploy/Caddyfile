@@ -1,0 +1,17 @@
+# Path filter in front of the api for the public tunnel: only the listed paths get through, everything else is a 404.
+# Caddy passes request headers (CF-Connecting-IP, set by Cloudflare) to the api unchanged.
+{
+	auto_https off
+	admin off
+}
+
+:8080 {
+	@allowed path /health /predict/*
+	# @demo path /demo/*   (add to the matcher above when the demo endpoints exist)
+	handle @allowed {
+		reverse_proxy api:8000
+	}
+	handle {
+		respond "Not Found" 404
+	}
+}

@@ -18,6 +18,7 @@ from app.cache import Cache
 from app.metrics import make_metrics
 from app.models import registry
 from app.models.base import Model, configure_torch_threads, set_thread_torch_threads
+from app.ratelimit import RateLimiter
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +46,10 @@ async def read_input(model: str, request: Request):
     m = request.app.state.models.get(model)
     if m is None:
         raise HTTPException(404, f"unknown model: {model}")
+    limiter = request.app.state.limiter
+    if limiter.per_min > 0 and not limiter.allow(limiter.client_ip(request.client.host, request.headers.get("cf-connecting-ip"))):
+        request.app.state.metrics.requests.labels(m.name, m.version, "429").inc()  # counted here: predict() never runs
+        raise HTTPException(429, "rate limit exceeded, retry later", {"Retry-After": "60"})
     if m.input_kind == "file":
         body = await read_body(request, MAX_UPLOAD_BYTES)
 
@@ -97,6 +102,9 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
     admin_token = os.environ.get("FERRY_ADMIN_TOKEN") or None
     lock = threading.Lock()
     threads = 0
+    # FERRY_RATE_LIMIT_PER_MIN: requests per client IP per minute on /predict; unset/0 = off.
+    # FERRY_TRUSTED_PROXY: hostname of the container in front (the path filter); only its peers' CF-Connecting-IP is believed.
+    rate_limit = int(os.environ.get("FERRY_RATE_LIMIT_PER_MIN") or 0)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -137,6 +145,7 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
 
     app = FastAPI(lifespan=lifespan)
     mx = app.state.metrics = make_metrics()
+    app.state.limiter = RateLimiter(rate_limit, os.environ.get("FERRY_TRUSTED_PROXY") or None)
 
     @app.get("/health")
     def health(request: Request):

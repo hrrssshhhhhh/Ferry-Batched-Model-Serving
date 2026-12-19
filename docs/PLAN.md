@@ -47,7 +47,7 @@ The server, scripts and tests are Python 3.12; the rest is YAML config files, a 
 | Dashboard | Prometheus + Grafana | Collects metrics every few seconds and draws live charts | 5 |
 | Packaging | Docker + Docker Compose | One command starts every service | 5 |
 | Testing / CI | pytest + GitHub Actions | Tests run on every push | 1 onward |
-| Cloud | AWS EC2 (Free Tier credits) | Public live demo | 6 |
+| Cloud | Cloudflare quick tunnel from the laptop (free) | Public live demo | 6 |
 | Demo page | React (Vite) on Vercel | Shows batching to non-technical visitors | 6b |
 
 **Why build the batcher yourself instead of using Triton or Ray Serve:** those tools already do dynamic batching, so writing your own shows you understand how it works. Mention them in the README as the production tools you modelled the design on.
@@ -169,8 +169,8 @@ Met: speed and accuracy tables in `results/README.md`, "Phase 4: PyTorch vs ONNX
 ### Phase 6 — Experiments, deploy, write-up (weeks 7–8)
 
 - [ ] Run the five experiments in the Experiments section with fixed settings; save CSVs and plots in `results/`
-- [ ] Deploy to one AWS EC2 instance with Docker Compose; set a budget alert first. See Deployment steps for instance size and HTTPS
-- [ ] All benchmark numbers come from the laptop, not EC2: t3 instances slow down once their CPU credits run out, so cloud numbers are not reproducible. The cloud run is a smoke test only
+- [ ] Public demo from the laptop through a Cloudflare quick tunnel (no cloud, no cost); see docs/DEPLOY.md
+- [ ] All benchmark numbers come from the laptop, not the public demo: the tunnel adds network noise. The tunnel run is a smoke test only
 - [ ] README: architecture diagram, results table, plots, how to run, design decisions, limitations
 - [ ] Record a 2-minute demo video or GIF of the dashboard under load
 - [ ] Write the final resume bullets with your real numbers
@@ -186,8 +186,8 @@ A small web page that a recruiter or professor can open and understand in 10 sec
 - [ ] "Simulate 100 users" button: calls a server-side `POST /demo/burst` endpoint that generates the 100 concurrent requests inside the server and streams back live throughput and p95 latency. Don't fire 100 requests from the browser: it sends only about 6 at a time to one host over HTTP/1.1, and the per-IP rate limit would block it anyway. Rate-limit `/demo/burst` itself (for example one burst per IP per minute)
 - [ ] A link to the Grafana dashboard and the GitHub repo
 - [ ] Add a `/demo/stats` endpoint and return batch info in API responses; allow the Vercel domain in CORS
-- [ ] Rate limit the demo endpoints so the burst button cannot overload the server or the AWS bill
-- [ ] Host the page on Vercel (free); it calls the API on the AWS instance over HTTPS
+- [ ] Rate limit the demo endpoints so the burst button cannot overload the server
+- [ ] Host the page on Vercel (free); it calls the API through the tunnel URL over HTTPS
 - [ ] When the instance is off, the page shows a "demo offline" notice and plays the recorded GIF instead
 
 **Done when:** a friend opens the Vercel link on their phone, runs a prediction and the 100-user burst, and can tell you what batching did.
@@ -231,26 +231,17 @@ Five experiments turn the project from "I built a server" into "I measured what 
 
 The whole project can cost close to zero: all development and experiments run on your laptop, and only the live demo uses the cloud.
 
-**How the AWS Free Tier works now.** Since 15 July 2025, new AWS accounts get USD 100 in credits at sign-up and can earn up to USD 100 more by completing starter activities such as launching an EC2 instance or setting a budget (AWS docs). A Free plan account ends after 6 months or when the credits run out, whichever comes first (AWS Free Tier terms). Older tutorials that promise "12 months of free EC2" describe the old program.
-
-### Deployment steps (Phase 6)
-
-1. Create the AWS account, turn on MFA for the root user, and create an AWS Budgets alert at USD 5 before launching anything.
-2. Launch one Linux EC2 instance with at least 4 GB RAM (t3.medium, or t3.large if memory is tight; check the hourly price in the console first). A t3.micro (1 GB) cannot hold PyTorch, two models, Redis, Prometheus and Grafana. Keep the default "standard" CPU credit mode: "unlimited" bills extra for sustained load.
-3. Install Docker, clone the repo, create `.env` (admin token, Grafana password), run `docker compose up -d`.
-4. Set up HTTPS, because a page served over HTTPS from Vercel cannot call a plain-HTTP API (the browser blocks it). Add a Caddy reverse-proxy service to Compose under a `prod` profile (so local `docker compose up` still starts only the four core services; on EC2 run `docker compose --profile prod up -d`) with a free domain (DuckDNS); Caddy gets the Let's Encrypt certificate automatically. A Cloudflare Tunnel is the alternative and needs no open ports.
-5. Open only ports 80/443 (for Caddy) and SSH from your own IP in the security group. Never expose Redis or the raw API port; Grafana goes behind Caddy with a password. Caddy must forward only `/predict/*` and `/health` (plus `/demo/*` later), never `/metrics` or `/admin/*`: `/metrics` has no auth.
-6. Run a short Locust test from your laptop against the public address and save the result.
-7. Stop or terminate the instance when you are not demoing; release any Elastic IP, because an unused one is billed.
+Decision (Phase 6): no AWS. The public demo runs from the laptop through a Cloudflare quick tunnel: no card, no cost, and the benchmark numbers come from the laptop anyway. Steps, smoke tests and limits are in [docs/DEPLOY.md](DEPLOY.md).
 
 ### Safety rules
 
-- Never commit AWS keys, `.env` files or Grafana passwords to GitHub; add them to `.gitignore` from day one.
-- Put rate limiting on the public endpoint so strangers cannot run up your bill.
+- Never commit `.env` files, the admin token or Grafana passwords; `.env` is in `.gitignore`.
+- Per-IP rate limiting on `/predict` (`FERRY_RATE_LIMIT_PER_MIN`) is on for every public run.
 - `/admin/*` routes require a secret token; without it anyone could swap your models.
-- Redis is never reachable from the internet (no `ports:` in Compose, nothing in the security group). An open Redis is one of the most common ways servers get taken over.
-- Change Grafana's default `admin/admin` password; share the dashboard publicly only as a snapshot or with anonymous read-only viewer access.
-- Keep a short "How to run locally" section in the README, so reviewers can test it even when the cloud demo is off.
+- Only `/health` and `/predict/*` (plus `/demo/*` later) go through the tunnel, via the path filter. `/metrics` has no auth and `/admin/*`, `/docs` must stay unreachable.
+- Redis is never reachable from outside (no `ports:` in Compose). Prometheus and the API port bind to `127.0.0.1`.
+- Change Grafana's default `admin/admin` password; Grafana is never put behind the tunnel.
+- Keep a short "How to run locally" section in the README, so reviewers can test it even when the demo is off.
 
 ## Resume, README and interviews
 
@@ -258,7 +249,7 @@ Add Ferry to the resume only after Phase 6, with real numbers in place of the br
 
 ### Resume entry (replaces LeaseGen)
 
-**Ferry: High-Throughput ML Inference Server** | Python, FastAPI, asyncio, ONNX Runtime, Redis, Docker, Prometheus, AWS | GitHub | Live
+**Ferry: High-Throughput ML Inference Server** | Python, FastAPI, asyncio, ONNX Runtime, Redis, Docker, Prometheus, Cloudflare Tunnel | GitHub | Live
 
 - Built a model-serving system from scratch with a dynamic batcher, bounded request queue and backpressure; raised throughput from [X] to [Y] req/s at p95 latency under [Z] ms
 - Kept the server stable at 2× overload (0 crashes vs [N] failures without backpressure) and swapped model versions live with zero failed requests
