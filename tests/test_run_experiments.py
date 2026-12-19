@@ -41,8 +41,11 @@ def test_parse_metrics_reads_batch_sum_count_and_queue():
     mx.batch_size.labels("resnet50").observe(2)
     mx.queue_length.labels("distilbert").set(3)
     text = generate_latest(mx.registry).decode()
-    assert parse_metrics(text, "distilbert") == (20.0, 3.0, 3.0)
-    assert parse_metrics(text, "resnet50") == (2.0, 1.0, None)
+    mx.requests.labels("distilbert", "torch", "200").inc(5)
+    mx.requests.labels("distilbert", "torch", "429").inc(2)
+    text = generate_latest(mx.registry).decode()
+    assert parse_metrics(text, "distilbert") == (20.0, 3.0, 3.0, 7.0)
+    assert parse_metrics(text, "resnet50") == (2.0, 1.0, None, 0.0)
 
 
 def test_batch_queue_stats():

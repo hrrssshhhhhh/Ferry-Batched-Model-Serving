@@ -26,7 +26,10 @@ def load(path: Path) -> list[dict] | None:
         print(f"skip {path.name}: not found", flush=True)
         return None
     with open(path, newline="") as f:
-        return [r for r in csv.DictReader(f) if not r.get("error")]
+        rows = [r for r in csv.DictReader(f) if not r.get("error")]
+    if noisy := sum(float(r.get("other_cpu_cores") or 0) > 1 for r in rows):
+        print(f"note {path.name}: {noisy} of {len(rows)} rows had other processes using over 1 core", flush=True)
+    return rows
 
 
 def medians(rows: list[dict], keys: list[str], value: str) -> dict[tuple, float]:

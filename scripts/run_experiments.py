@@ -106,9 +106,10 @@ def append_rows(path: Path, fields: list[str], rows: list[dict]) -> None:
         os.fsync(f.fileno())
 
 
-def parse_metrics(text: str, model: str) -> tuple[float, float, float | None]:
-    """(ferry_batch_size sum, count, ferry_queue_length) for one model from /metrics text; queue None if absent."""
-    s = c = 0.0
+def parse_metrics(text: str, model: str) -> tuple[float, float, float | None, float]:
+    """(ferry_batch_size sum, count, ferry_queue_length, finished requests) for one model from /metrics text;
+    queue None if absent."""
+    s = c = done = 0.0
     q = None
     for fam in text_string_to_metric_families(text):
         for smp in fam.samples:
@@ -120,7 +121,9 @@ def parse_metrics(text: str, model: str) -> tuple[float, float, float | None]:
                 c = smp.value
             elif smp.name == "ferry_queue_length":
                 q = smp.value
-    return s, c, q
+            elif smp.name == "ferry_requests_total":
+                done += smp.value
+    return s, c, q, done
 
 
 def batch_queue_stats(before: tuple, after: tuple, queue_samples: list, naive: bool) -> dict:
@@ -185,6 +188,20 @@ def scrape(model: str) -> tuple:
     return parse_metrics(urllib.request.urlopen(URL + "/metrics", timeout=5).read().decode(), model)
 
 
+def wait_idle(model: str, limit_s: int = 120) -> float:
+    """Wait for the requests the stopped warm-up Locust left behind: uvicorn does not cancel a request whose client
+    went away, so up to `users` of them would otherwise run inside the measured window. Idle = queue empty and no
+    request finished for 2 s. Returns the seconds waited."""
+    t0, last = time.perf_counter(), None
+    while time.perf_counter() - t0 < limit_s:
+        _, _, q, done = scrape(model)
+        if done == last and not q:
+            return time.perf_counter() - t0
+        last = done
+        time.sleep(2)
+    raise RuntimeError(f"server still busy {limit_s} s after the warm-up")
+
+
 def measure_once(spec: dict, tag: str, warm: int, measure: int) -> dict:
     """One fresh server, warm-up, measured window. Raises on anything that makes the run unusable."""
     exp, model, naive = spec["experiment"], spec["model"], spec["mode"] == "naive"
@@ -211,6 +228,9 @@ def measure_once(spec: dict, tag: str, warm: int, measure: int) -> dict:
         user_class = OPEN_USER_CLASS[model] if exp == "exp4" else MODELS[model]
         rate = spec["users"] / 5 if exp == "exp4" else None
         locust(user_class, spec["users"], warm, RAW / f"warmup_{tag}", LOCUST_CORES, rate, check=False)
+        if exp != "exp4":  # exp4 keeps run_overload's method: the overload carries on into the measured window
+            if (idle := wait_idle(model)) > 3:
+                print(f"{tag}: waited {idle:.0f} s for warm-up leftovers", flush=True)
         m0, samples, stop = scrape(model), [], threading.Event()
 
         def sample():
@@ -239,6 +259,10 @@ def measure_once(spec: dict, tag: str, warm: int, measure: int) -> dict:
             stop_server(server)
     if exp == "exp4":
         stats |= open_loop_stats(parse_status(RAW / f"{tag}_stats.csv"), spec["users"])
+        # with limits on every request gets a fast answer, so a shortfall means Locust could not offer the rate
+        if spec["limits"] == "on" and stats["req_per_s"] < 0.9 * stats["target_req_per_s"]:
+            print(f"WARNING: {tag} offered {stats['req_per_s']} req/s of {stats['target_req_per_s']} wanted: "
+                  "Locust is the bottleneck", flush=True)
     else:
         stats |= parse_stats(RAW / f"{tag}_stats.csv")
     if other > 1.0:
@@ -309,7 +333,7 @@ def run_experiment(exp: str, args, out_dir: Path, hw: dict) -> None:
             row["error"] = "on battery"
         row = spec | row | hw | {"power_plugged": plugged, "server_cores": SERVER_CORES, "locust_cores": LOCUST_CORES}
         append_rows(path, FIELDS, [row])
-        if tl:
+        if tl and not row["error"]:  # the plot has no error column to filter on; resume re-runs these
             append_rows(out_dir / TIMELINE, TIMELINE_FIELDS, tl)
         print(f"[{exp} {i}/{len(todo)}] {row}", flush=True)
 

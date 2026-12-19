@@ -175,6 +175,9 @@ def start_server(cores: list[int], serial: bool, torch_threads: int, mode: str =
 def locust(user_class: str, users: int, seconds: int, prefix: Path, cores: list[int], spawn_rate: float | None = None,
            check: bool = True, full_history: bool = False):
     psutil.Process().cpu_affinity(cores)
+    for suffix in ("_stats.csv", "_stats_history.csv", "_failures.csv", "_exceptions.csv"):
+        # a Locust that dies before writing (check=False) must not leave an older run's files to be read as this one's
+        Path(f"{prefix}{suffix}").unlink(missing_ok=True)
     # the timeout only catches a hung Locust; it normally exits right after --run-time
     subprocess.run([sys.executable, "-m", "locust", "-f", "loadtest/locustfile.py", "--headless", "--host", URL,
                     "-u", str(users), "-r", str(spawn_rate or users), "--run-time", f"{seconds}s", "--csv", str(prefix),
