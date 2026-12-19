@@ -186,3 +186,22 @@ uv run python -m scripts.run_onnx --models resnet50 --backends onnx-int8 --repea
 uv run python -m scripts.run_swap --control
 uv run python -m scripts.run_swap
 ```
+
+## Background CPU before Phase 6
+
+`scripts/probe_background.py`: no server; 30 s idle, then 10 busy-loop processes pinned to cores 0-9 for 60 s three ways (start/end snapshots only, as `run_onnx.py` does; plus a `psutil.process_iter()` sweep every 2 s; snapshots only again), CPU of all other processes in cores. Two runs, laptop on AC, Docker Desktop with no containers, Chrome and VS Code open.
+
+| phase (other-process cores) | run 1 | run 2 |
+|---|---|---|
+| idle | 2.31 (WmiPrvSE 1.44) | 1.07 (WmiPrvSE 0.32) |
+| load, snapshots only | 2.15 (WmiPrvSE 0.81) | 1.13 (WmiPrvSE 0.26) |
+| load + 2 s process sweep | 1.46 (WmiPrvSE 0.54) | 1.67 (WmiPrvSE 0.34) |
+| load, snapshots only (repeat) | 2.29 (WmiPrvSE 0.91) | 2.02 (WmiPrvSE 0.30; claude.exe 0.68) |
+
+Findings:
+- `WmiPrvSE` is not load-driven and not caused by the harness: it was busiest in run 1's idle phase, and the sweep phase was no higher than the snapshot-only phases. Its CPU is bursty (0.3-1.4 cores, 0.00 when quiet for 30 s).
+- The WMI-Activity log (readable without admin) shows the callers: Dell agents (`Dell.TechHub.Diagnostics.SubAgent`), `SecurityHealthService` (Win32_DeviceGuard), `NVDisplay.Container`, and several now-exited clients running process-start event subscriptions and BitLocker volume queries every few seconds. The hot host process serves the Provider_DiagnosticsServices / PlatformBios (`wmiprov.dll`) providers; the one client behind each burst was not isolated (event log gives no CPU per client).
+- Other steady users: `MsMpEng` (Defender) 0.1-0.25, VS Code 0.1-0.35, `svchost` 0.1-0.4, `System` 0.1-0.3, `MemCompression` up to 0.4, `XtuService` 0.05.
+- So the 2.3-4.1 cores in Phase 4 are the machine's baseline plus bursts (the Phase 4 runs also had Locust, whose children are excluded), not a reaction to load. Idle total here is already 1.1-2.3 cores.
+
+For benchmark runs: quit Chrome, VS Code and the Dell apps (TechHub, SupportAssist, Alienware Command Center) if possible; services stay on. Keep recording `other_cpu_cores`; compare runs only within the same session.
