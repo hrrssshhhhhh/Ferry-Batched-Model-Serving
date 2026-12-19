@@ -279,7 +279,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (model) (rate(ferry_cache_requests_total{result=\"hit\"}[1m])) / sum by (model) (rate(ferry_cache_requests_total[1m]))",
+          "expr": "sum by (model) (rate(ferry_cache_requests_total{result=\"hit\"}[1m])) / sum by (model) (rate(ferry_cache_requests_total[1m])) or 0 * sum by (model) (rate(ferry_cache_requests_total[1m]))",
           "legendFormat": "{{model}}",
           "refId": "A"
         }
