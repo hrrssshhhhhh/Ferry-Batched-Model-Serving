@@ -2,7 +2,7 @@
 
 A model-serving server built from scratch in Python. It takes requests from many users at once, groups them into batches with a hand-written dynamic batcher (size-or-timeout, modelled on Triton and Ray Serve), runs them through ResNet-50 and DistilBERT SST-2 on PyTorch or ONNX Runtime, and stays up under overload by answering 429 instead of queueing forever. Around that core: a Redis result cache, live model swaps between batches, Prometheus metrics with a Grafana dashboard, Docker Compose, CI, and a public demo through a Cloudflare tunnel with a path filter and a per-IP rate limit. Five experiments measure what each design choice buys on a laptop CPU, including where it bought nothing.
 
-Status (Dec 20, 2026): Phases 0-5 done; Phase 6 experiments 1, 2, 3 and 5 done (3 repeats each), Experiment 4 (backpressure) re-run after a load-generator fix. Full numbers: [results/README.md](results/README.md). Plan: [docs/PLAN.md](docs/PLAN.md). Study notes: [docs/LEARNING.md](docs/LEARNING.md).
+Status (Dec 20, 2026): Phases 0-5 done; Phase 6 experiments 1-5 done (3 repeats each; Experiment 4 re-run twice after fixing a two-step load-generator bug). Full numbers: [results/README.md](results/README.md). Plan: [docs/PLAN.md](docs/PLAN.md). Study notes: [docs/LEARNING.md](docs/LEARNING.md).
 
 ![Grafana dashboard under load with a live model swap](docs/demo.gif)
 
@@ -45,7 +45,7 @@ Laptop CPU (Intel i5-13450HX, server on 10 logical cores, Locust on 2 others, on
 | 1 | How much does batching help? | DistilBERT: peak throughput 125.3 req/s unbatched -> 148.0 batched (1.18x) -> 197.9 with 5 parallel batch workers (1.58x). ResNet-50: no gain; unbatched peaked at 36.4 req/s, batched at 28.9. Batching did shorten the tail at 200 users (ResNet-50 p99 7.2 s vs 12 s unbatched). |
 | 2 | Which batch size is best? | Batch 1 is clearly worst (27% / 42% below the best). Batch 4-8 best for ResNet-50 (28.4 / 28.1 req/s, p95 under 2,000 ms), 8-32 for DistilBERT (144-148 req/s, p95 at most 450 ms); differences above 4 are within run-to-run spread. |
 | 3 | What does waiting cost? | Nothing measurable at 50 users: waiting 10 ms changed p95 by 0 ms and throughput by +0.3% / -0.2%, because batches fill before any wait timer runs out. |
-| 4 | Does backpressure keep it alive? | Yes: at 2x load with limits on, 0 crashes, 0 5xx other than 504 and 0 connection errors in 12 runs; p99 of served requests 2.3 s (ResNet-50) and 0.71-0.77 s (DistilBERT) vs 9.5-10 s with limits off. Not throughput: DistilBERT served 96.7 req/s with limits on vs 128.5 off, and ResNet-50 at the default queue of 64 got 8% 504s. |
+| 4 | Does backpressure keep it alive? | Yes: at 2x load with limits on, 0 crashes, 0 5xx other than 504 and 0 connection errors in 12 runs; p99 of served requests 0.88-0.99 s (DistilBERT) and 2.3 s (ResNet-50) vs 11-12 s and 11 s with limits off, with no throughput lost (DistilBERT 118.93 vs 114.45 req/s served). ResNet-50 at the default queue of 64 got 12-16% 504s; the Phase 3 queue of 24 turns those into 429s. |
 | 5 | Are ONNX and INT8 worth it? | Static INT8 cut ResNet-50 p95 by 82% (2,200 -> 390 ms, 5.6x req/s) with no measurable top-1 loss (87.44% vs 87.18%). Dynamic INT8 cut DistilBERT p95 by 55% (490 -> 220 ms, 2.1x req/s) for 0.8-0.9 accuracy points. Ratios are against Experiment 5's own PyTorch runs, about 10% slower than the same settings in Experiments 1-3; against those, INT8 is 5.0x / 1.8x. |
 
 Also measured: five live model swaps under a 30-user load with 0 failed of 6,737 requests (Phase 4); a Redis cache at 25% repeated inputs gave about 1.2x throughput but no better p50 (Phase 3).
@@ -64,7 +64,7 @@ Experiment 3: at 50 users the wait timer made no measurable difference, because 
 
 ![Experiment 4: backpressure at 2x load](results/plots/exp4_backpressure.png)
 
-Experiment 4: with queue limits on, overload turns into fast 429s and served requests keep a p99 under 2.5 s; with limits off nothing is rejected but every request waits about 10 s.
+Experiment 4: with queue limits on, overload turns into fast 429s and served requests keep a p99 under 2.5 s; with limits off nothing is rejected but every request waits 10-12 s.
 
 ![Experiment 5: latency by backend](results/plots/exp5_backends.png)
 
@@ -129,7 +129,7 @@ uv run python scripts/plot_results.py
 
 - One laptop CPU, with 0.3-4.1 cores of background load during the benchmarks; absolute numbers will differ elsewhere. No GPU, where batching should matter much more.
 - Batching did not beat the unbatched server for ResNet-50 on this CPU, and Experiment 3 at 50 users cannot show the cost of waiting (batches always filled); light-load runs were not done.
-- With limits on, DistilBERT sheds load below its capacity: at 150 req/s (about 17% above the 128.5 req/s it serves with limits off) 45-46% of requests got 429 and only 81-83 req/s were served, on 2.0-2.1 cores. Server-side counts match Locust's, so it is real; the cause is untested (suspected sub-second arrival bunching).
+- The default queue of 64 is too deep for ResNet-50 on this CPU: at 2x load it got 12-16% 504s instead of 429s. `FERRY_MAX_QUEUE_SIZE_RESNET50=24` fixed that in Phase 3 (two runs, bursty load); not re-measured with spread-out arrivals.
 - One Uvicorn worker: swap state, the rate limiter and the queues live in one process. Next: several workers sharing a Redis queue behind a load balancer, autoscaling on queue length.
 - The public demo runs only while the laptop does, and the quick-tunnel URL changes per start.
 - DistilBERT dynamic INT8 makes 17 of 872 answers depend on batch-mates; ResNet INT8 accuracy was checked on 10 Imagenette classes only.
@@ -174,7 +174,7 @@ Batched mode; each model has its own queue:
 
 The real bound per model is therefore 64 queued, plus up to `FERRY_MAX_BATCH_SIZE` already taken out of the queue into the batch being collected, plus the batch currently running. Naive mode has none of these limits (only `--limit-concurrency`).
 
-Sizing the queue: a request admitted at the back waits for the running batch, the batch being collected and everything queued ahead of it. To have overload answered with 429 rather than 504, keep `queue size + 2 x FERRY_MAX_BATCH_SIZE <= model throughput (req/s) x queue timeout (s)`. On the benchmark laptop ResNet-50 serves about 20 req/s under overload, so 20 x 2 - 16 = 24 (`FERRY_MAX_QUEUE_SIZE_RESNET50=24`); the shared default of 64 gave about 23% 504s at 2x load. DistilBERT (about 84 req/s under overload) has room to spare at 64: 84 x 2 - 16 = 152. The default stays 64 because throughput depends on the machine. A full queue is refused before the input is decoded or tokenized, so a 429 costs little work. (Dec 20, 2026: the "under overload" throughputs above come from Phase 3 runs whose load arrived in bursts once per second; see the correction in results/README.md. The rule stands; the numbers in it will be revisited after the Experiment 4 re-run.)
+Sizing the queue: a request admitted at the back waits for the running batch, the batch being collected and everything queued ahead of it. To have overload answered with 429 rather than 504, keep `queue size + 2 x FERRY_MAX_BATCH_SIZE <= model throughput (req/s) x queue timeout (s)`. On the benchmark laptop ResNet-50 serves about 20 req/s under overload, so 20 x 2 - 16 = 24 (`FERRY_MAX_QUEUE_SIZE_RESNET50=24`); the shared default of 64 gave about 23% 504s at 2x load. DistilBERT (about 84 req/s under overload) has room to spare at 64: 84 x 2 - 16 = 152. The default stays 64 because throughput depends on the machine. A full queue is refused before the input is decoded or tokenized, so a 429 costs little work. (Dec 20, 2026: the "under overload" throughputs above come from Phase 3 runs whose load arrived in bursts once per second; see the correction in results/README.md. With spread-out arrivals, Experiment 4 measured 25.3-28.4 req/s for ResNet-50 and 117.2-119.7 for DistilBERT with limits on, so with the medians (25.85, 118.93) the rule gives about 35 and 220 on this laptop; 24 stays a safe, slightly conservative ResNet-50 setting, and at the default of 64 ResNet-50 got 12-16% 504s.)
 
 ### Rate limit (public runs)
 
@@ -220,7 +220,7 @@ curl -X POST -H "Authorization: Bearer $FERRY_ADMIN_TOKEN" localhost:8000/admin/
 
 Swap load test: `uv run python -m scripts.run_swap --control` first (same load, no swaps: `results/swap_control.csv`), then `uv run python -m scripts.run_swap`, which swaps ResNet-50 through torch, onnx-fp32 and onnx-int8 every 15 s during a 90 s, 30-user Locust run against the shipped queue limits (64, 2 s timeout) and writes `results/swap.csv`. Both must show 0 failed requests; each exits non-zero if any request failed, Locust made no requests, or a swap was not 200.
 
-Overload load test: `ResnetOpenUser` / `DistilbertOpenUser` in `loadtest/locustfile.py` send one request per user every 5 s regardless of server speed (open loop; arrival rate = users / 5). Each user waits a random 0-5 s before its first request, so arrivals are spread over time instead of one burst per second (Locust starts each second's users together). Every non-200 answer is reported under its own name `"<path> [<status>]"` (`[0]` = connection error), so the plain `"<path>"` row holds only 200s. 429s are not failures, so Locust's failure count is every other non-200 plus connection errors.
+Overload load test: `ResnetOpenUser` / `DistilbertOpenUser` in `loadtest/locustfile.py` send one request per user every 5 s regardless of server speed (open loop; arrival rate = users / 5). Each user waits a random 0-5 s before its first request and then restarts Locust's pacing clock, so arrivals are spread over time instead of one burst per second (Locust starts each second's users together, and `constant_throughput` would otherwise pace from the user's creation time). Every non-200 answer is reported under its own name `"<path> [<status>]"` (`[0]` = connection error), so the plain `"<path>"` row holds only 200s. 429s are not failures, so Locust's failure count is every other non-200 plus connection errors.
 
 ### Metrics
 
