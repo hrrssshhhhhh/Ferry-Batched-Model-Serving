@@ -28,11 +28,11 @@ Ferry is a model-serving server you build from scratch in Python: it takes reque
 - [x] Model versions swap live with zero failed requests
 - [ ] Five experiments run, each with a plot and a result line in the README (1, 2, 3, 5 done; 4 pending re-run)
 - [x] Live demo on a cloud machine and CI tests passing on GitHub (deviation: the demo runs from the laptop through a Cloudflare quick tunnel, not a cloud machine; see Phase 6)
-- [ ] Demo page on Vercel: a stranger can run a prediction and the 100-user burst from their phone
+- ~~Demo page on Vercel: a stranger can run a prediction and the 100-user burst from their phone~~ Dropped (Dec 20, 2026): see Phase 6b
 
 ## Tech stack
 
-The server, scripts and tests are Python 3.12; the rest is YAML config files, a few Bash commands, and a small React (Vite) page for the live demo in Phase 6b. Every tool is free and runs on a laptop CPU.
+The server, scripts and tests are Python 3.12; the rest is YAML config files, a few Bash commands, and a small React (Vite) page for the live demo in Phase 6b (dropped Dec 20, 2026). Every tool is free and runs on a laptop CPU.
 
 | Layer | Tool | What it does in Ferry | Phase |
 |---|---|---|---|
@@ -80,7 +80,7 @@ Ferry-Batched-Model-Serving/
 ├─ tests/                # pytest unit and integration tests
 ├─ results/              # CSVs and plots from experiments
 ├─ deploy/               # prometheus.yml, grafana dashboard JSON
-├─ web/                  # Vite demo page (Phase 6b)
+├─ web/                  # Vite demo page (Phase 6b, dropped)
 ├─ Dockerfile
 ├─ docker-compose.yml
 ├─ .github/workflows/ci.yml
@@ -179,7 +179,9 @@ Met: speed and accuracy tables in `results/README.md`, "Phase 4: PyTorch vs ONNX
 
 **Status (Dec 20, 2026):** Experiments 1, 2, 3 and 5 done: 3 repeats per point, 216 runs overnight with 0 errors and 0 retries, CSVs and plots in `results/`, write-up in `results/README.md` ("Phase 6"). Headline: batching raised DistilBERT peak throughput from 125.3 to 148.0 req/s (1 worker) and 197.9 (5 batch workers); ResNet-50 gained nothing (unbatched 36.4 vs batched 28.9 req/s peak); static INT8 cut ResNet-50 p95 by 82%. Experiment 4 is pending a re-run: its first run measured a Locust artifact (the open-loop load arrived as one burst per second), fixed in 3c602af; the Phase 3 overload CSVs carry the same artifact. Tunnel smoke test done (`results/tunnel_smoke.csv`, docs/DEPLOY.md). Demo GIF done (`docs/demo.gif`). Still open: Experiment 4 re-run, final resume bullet for overload.
 
-### Phase 6b — Live demo page (2–3 days, end of week 8)
+### Phase 6b — Live demo page (2–3 days, end of week 8): DROPPED
+
+**Ruling (Dec 20, 2026):** dropped. The project is for MS CS applications; admissions readers spend minutes per file and rarely open a live demo, and with no paid cloud the API is up only while the laptop runs the tunnel, under a URL that changes per start, so most visitors would see the offline view. `docs/demo.gif` shows the running system, and `docs/DEPLOY.md` keeps the tunnel setup for anyone who runs it. The time goes to a short tech report instead (to be planned after the Phase 6 PR). The original items stay below for the record.
 
 A small web page that a recruiter or professor can open and understand in 10 seconds, without reading the API docs or Grafana.
 
