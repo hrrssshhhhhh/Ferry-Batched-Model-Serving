@@ -23,16 +23,16 @@ Laptop CPU (Intel i5-13450HX, server on 10 logical cores, Locust on 2 others, on
 | # | Question | Result |
 |---|---|---|
 | 1 | How much does batching help? | DistilBERT: peak throughput 125.3 req/s unbatched -> 148.0 batched (1.18x) -> 197.9 with 5 parallel batch workers (1.58x). ResNet-50: no gain; unbatched peaked at 36.4 req/s, batched at 28.9. Batching did shorten the tail at 200 users (ResNet-50 p99 7.2 s vs 12 s unbatched). |
-| 2 | Which batch size is best? | Batch 1 is clearly worst (27% / 42% below the best). Batch 4-8 best for ResNet-50 (28.4 / 28.1 req/s, p95 under 2,000 ms), 8-32 for DistilBERT (145-148 req/s, p95 under 450 ms); differences above 4 are within run-to-run spread. |
+| 2 | Which batch size is best? | Batch 1 is clearly worst (27% / 42% below the best). Batch 4-8 best for ResNet-50 (28.4 / 28.1 req/s, p95 under 2,000 ms), 8-32 for DistilBERT (144-148 req/s, p95 at most 450 ms); differences above 4 are within run-to-run spread. |
 | 3 | What does waiting cost? | Nothing measurable at 50 users: waiting 10 ms changed p95 by 0 ms and throughput by +0.3% / -0.2%, because batches fill before any wait timer runs out. |
 | 4 | Does backpressure keep it alive? | **Pending re-run.** The first run measured a load-generator artifact (Locust sent the "steady" rate as one burst per second); fixed in 3c602af. |
-| 5 | Are ONNX and INT8 worth it? | Static INT8 cut ResNet-50 p95 by 82% (2,200 -> 390 ms, 5.6x req/s) with no measurable top-1 loss (87.44% vs 87.18%). Dynamic INT8 cut DistilBERT p95 by 55% (490 -> 220 ms, 2.1x req/s) for 0.8-0.9 accuracy points. |
+| 5 | Are ONNX and INT8 worth it? | Static INT8 cut ResNet-50 p95 by 82% (2,200 -> 390 ms, 5.6x req/s) with no measurable top-1 loss (87.44% vs 87.18%). Dynamic INT8 cut DistilBERT p95 by 55% (490 -> 220 ms, 2.1x req/s) for 0.8-0.9 accuracy points. Ratios are against Experiment 5's own PyTorch runs, about 10% slower than the same settings in Experiments 1-3; against those, INT8 is 5.0x / 1.8x. |
 
 Also measured: five live model swaps under a 30-user load with 0 failed of 6,737 requests (Phase 4); a Redis cache at 25% repeated inputs gave about 1.2x throughput but no better p50 (Phase 3).
 
 ![Experiment 1: throughput vs users](results/plots/exp1_throughput_vs_users.png)
 
-Experiment 1: on DistilBERT batching wins from 10 users up, and several smaller batches in parallel win more. On ResNet-50 ten single-thread requests side by side already keep the cores busy, so batching cannot pass them.
+Experiment 1: on DistilBERT batching wins from 10 users up, and several smaller batches in parallel win more. On ResNet-50 batching did not beat ten single-thread requests side by side on this CPU (a likely reason, not tested: those already keep the cores busy).
 
 ![Experiment 5: latency by backend](results/plots/exp5_backends.png)
 
@@ -72,7 +72,7 @@ curl localhost:8000/health
 
 ## Reproduce the main result
 
-Experiment 1 (batching on vs off, both models, 3 repeats, about 3.5 hours). Needs at least 12 logical cores (server on 0-9, Locust on 10-11), the laptop on AC and other apps closed; the harness refuses to overwrite a CSV, so move the published one aside first:
+Experiment 1 (batching on vs off, both models, 3 repeats; the published run took 4 h 23 min). Needs at least 12 logical cores (server on 0-9, Locust on 10-11), the laptop on AC and other apps closed; the harness refuses to overwrite a CSV, so move the published one aside first:
 
 ```bash
 uv run python scripts/make_loadtest_data.py
@@ -81,7 +81,7 @@ uv run python -m scripts.run_experiments exp1        # add --models distilbert f
 uv run python scripts/plot_results.py
 ```
 
-`uv run python -m scripts.run_experiments all --resume` runs all five experiments (about 6.5 hours) and resumes after a crash.
+`uv run python -m scripts.run_experiments all --resume` runs all five experiments (the published run took about 7 h 20 min; the harness's own ETA is lower) and resumes after a crash.
 
 ## Design decisions
 
