@@ -54,9 +54,21 @@ Also measured: five live model swaps under a 30-user load with 0 failed of 6,737
 
 Experiment 1: on DistilBERT batching wins from 10 users up, and several smaller batches in parallel win more. On ResNet-50 batching did not beat ten single-thread requests side by side on this CPU (a likely reason, not tested: those already keep the cores busy).
 
+![Experiment 2: batch size](results/plots/exp2_batch_size.png)
+
+Experiment 2: batch size 1 is clearly worst; above 4 the differences are within run-to-run spread, so the default of 8 is a safe choice for both models.
+
+![Experiment 3: max wait](results/plots/exp3_wait.png)
+
+Experiment 3: at 50 users the wait timer made no measurable difference, because batches fill before it runs out (light load, where it could matter, was not tested).
+
+![Experiment 4: backpressure at 2x load](results/plots/exp4_backpressure.png)
+
+Experiment 4: with queue limits on, overload turns into fast 429s and served requests keep a p99 under 2.5 s; with limits off nothing is rejected but every request waits about 10 s.
+
 ![Experiment 5: latency by backend](results/plots/exp5_backends.png)
 
-Experiment 5: INT8 was the largest single speed-up in the project. Other plots: [batch size](results/plots/exp2_batch_size.png), [max wait](results/plots/exp3_wait.png).
+Experiment 5: INT8 was the largest single speed-up in the project.
 
 ## Quick start (Docker)
 

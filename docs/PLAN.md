@@ -263,9 +263,9 @@ Add Ferry to the resume only after Phase 6, with real numbers in place of the br
 
 ### README checklist
 
-- [ ] One-line summary and a GIF of the dashboard under load at the top
-- [x] Architecture diagram (does not show the tunnel, path filter or rate limit; the README adds a text line for the public path)
-- [ ] Results table and the five plots, each with one sentence of interpretation
+- [x] One-line summary and a GIF of the dashboard under load at the top
+- [x] Architecture diagram (Mermaid in the README; shows the tunnel, path filter and rate limit)
+- [x] Results table and the five plots, each with one sentence of interpretation
 - [x] `docker compose up` quick start that works on a clean machine
 - [x] Design decisions: why asyncio, why size-or-timeout batching, why 429 instead of an unbounded queue
 - [x] Limitations and what you would build next (GPU support, multiple workers sharing a Redis queue, autoscaling)
