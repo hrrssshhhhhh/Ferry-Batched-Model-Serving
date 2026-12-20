@@ -117,6 +117,28 @@ def test_bad_item_fails_only_itself_and_loop_survives():
     assert later[0] == {"value": 9}
 
 
+def test_error_outside_model_call_fails_callers_instead_of_hanging():
+    calls = []
+
+    def on_batch(size):
+        calls.append(size)
+        if len(calls) == 1:
+            raise RuntimeError("metrics broke")
+
+    async def body():
+        b = Batcher(EchoModel(), 8, 5, on_batch=on_batch)
+        b.start()
+        try:
+            first = await asyncio.wait_for(asyncio.gather(b.submit(1), b.submit(2), return_exceptions=True), 2)
+            return first, await asyncio.wait_for(b.submit(3), 2)
+        finally:
+            await b.stop()
+
+    first, later = run(body())
+    assert [type(r) for r in first] == [RuntimeError, RuntimeError]
+    assert later[0] == {"value": 3}
+
+
 def test_only_one_batch_executes_at_a_time():
     m = EchoModel(delay=0.03)
 

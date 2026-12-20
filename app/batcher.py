@@ -140,6 +140,17 @@ class Batcher:
 
     async def _execute(self, live: list) -> None:
         """Never raises: every future in `live` ends up with a result or an exception."""
+        try:
+            await self._execute_batch(live)
+        except Exception as e:  # a bug outside the guarded model calls (e.g. on_batch): fail the callers, never hang them
+            for _, fut, _, _ in live:
+                if not fut.done():
+                    fut.set_exception(e)
+        except BaseException:  # cancelled (event loop shutting down): callers still get an answer
+            self._fail(live)
+            raise
+
+    async def _execute_batch(self, live: list) -> None:
         loop = asyncio.get_running_loop()
         items = [e[0] for e in live]
         model = self.model  # read once: a swap during this batch (predict, postprocess, retries) applies to the next one
