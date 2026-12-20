@@ -3,6 +3,8 @@ import random
 from pathlib import Path
 from uuid import uuid4
 
+import gevent
+
 from locust import HttpUser, constant, constant_throughput, task
 
 DATA = Path(__file__).parent / "data"
@@ -37,6 +39,11 @@ class OpenUser(HttpUser):
 
     abstract = True
     wait_time = constant_throughput(0.2)
+
+    def on_start(self):
+        # Locust starts each second's spawn_rate users together and constant_throughput keeps their phase,
+        # so without this the "steady" rate arrives as one burst per second.
+        gevent.sleep(random.uniform(0, 5))
 
     def post(self, path, **kwargs):
         with self.client.post(path, catch_response=True, **kwargs) as r:
