@@ -56,7 +56,7 @@ The server, scripts and tests are Python 3.12; the rest is YAML config files, a 
 
 Every request goes through one path: gateway, queue, batcher, model, and back to the caller. Redis, monitoring and the model registry sit beside that path.
 
-![Ferry architecture · request path top to bottom](architecture.png)
+Architecture diagram: see the README, section [Architecture](../README.md#architecture) (Mermaid, kept up to date there).
 
 The batcher is the only box with real design trade-offs, so it gets the most code, tests and experiments.
 

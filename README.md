@@ -10,13 +10,31 @@ Status (Dec 20, 2026): Phases 0-5 done; Phase 6 experiments 1, 2, 3 and 5 done (
 
 ## Architecture
 
-![Ferry architecture: request path top to bottom](docs/architecture.png)
+```mermaid
+flowchart TD
+    C["Clients, Locust load tests"]
+    subgraph PUB["Public demo only (compose profile public)"]
+        CF["Cloudflare quick tunnel (cloudflared)"]
+        F["Path filter (Caddy): only /health and /predict/*"]
+    end
+    A["API (FastAPI, one Uvicorn worker)<br/>per-IP rate limit, input checks,<br/>429 when the model's queue is full"]
+    R[("Result cache (Redis)")]
+    Q["Bounded queue per model<br/>(asyncio, 429 when full, 504 after timeout)"]
+    B["Dynamic batcher<br/>sends a batch when it is full or max wait is up"]
+    W["Inference threads (1 or more batch workers)<br/>ResNet-50, DistilBERT on PyTorch or ONNX Runtime"]
+    REG["Model registry: models/name/version<br/>live swap via POST /admin/models/.../activate"]
+    P["Prometheus + Grafana<br/>latency, queue, batch size, served version"]
 
-Every request goes through one path: API, per-model bounded queue, batcher, model, and back. Redis, metrics and the model registry sit beside it. The public demo adds two hops in front (not drawn in the diagram):
+    C -->|"HTTPS"| CF --> F --> A
+    C -->|"local: port 8000"| A
+    A <-->|"lookup / store"| R
+    A -->|"decoded, tokenized item"| Q --> B --> W
+    W -->|"results"| A
+    REG -->|"load new version, switch between batches"| W
+    P -.->|"scrapes /metrics"| A
+```
 
-```
-internet -> Cloudflare -> cloudflared -> filter (Caddy: only /health, /predict/*) -> api:8000 (per-IP rate limit)
-```
+Every request takes one path: API, the model's bounded queue, the batcher, an inference thread, and back. A repeated input is answered from Redis before it is queued. Prometheus scrapes `/metrics` from the API. The public demo adds the tunnel and the path filter in front; `/metrics`, `/admin/*` and `/docs` are not reachable through it.
 
 ## Results
 

@@ -4,7 +4,7 @@ Every number below comes from a CSV in `results/` (medians of 3 runs on one lapt
 
 ## Resume entry
 
-**Ferry: High-Throughput ML Inference Server** | Python, FastAPI, asyncio, ONNX Runtime, Redis, Docker, Prometheus, Grafana, Cloudflare Tunnel | GitHub | Live
+**Ferry: High-Throughput ML Inference Server** | Python, FastAPI, asyncio, ONNX Runtime, Redis, Docker, Prometheus, Grafana, Cloudflare Tunnel | GitHub | Demo GIF
 
 - Built a model-serving system from scratch with a dynamic batcher, bounded per-model queues and 429 backpressure; with parallel batch workers, raised DistilBERT peak throughput from 125 to 197 req/s (1.57x over a parallel unbatched baseline) at 360 ms p95 with 50 concurrent users
 - Cut ResNet-50 p95 latency 82% (2,200 to 390 ms) and raised throughput 5.5x with ONNX Runtime static INT8, with no measurable top-1 loss on Imagenette (87.44% vs 87.18%); swapped model versions live under load with 0 failed of 6,737 requests
