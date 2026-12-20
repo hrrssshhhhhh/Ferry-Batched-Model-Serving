@@ -30,40 +30,21 @@ import onnxruntime
 import psutil
 
 from app.models.onnx_backend import onnx_path
-from scripts.run_baseline import (MODELS, RAW, ROOT, WARMUP_S, MEASURE_S, locust, machine, max_gap_s, parse_cores,
-                                  parse_stats, preflight, start_server)
+from scripts.run_baseline import (ATTEMPTS, MAX_GAP_S, MODELS, RAW, ROOT, WARMUP_S, MEASURE_S, cpu_seconds,
+                                  locust, machine, max_gap_s, other_cpu_cores, parse_cores, parse_stats, preflight,
+                                  start_server)
 
 BACKENDS = ("torch", "onnx", "onnx-int8")
 FOLDERS = {"onnx": "onnx-fp32", "onnx-int8": "onnx-int8"}  # FERRY_BACKEND -> models/<name>/<folder>
 FIELDS = ["model", "backend", "mode", "run", "users", "req_per_s", "p50_ms", "p95_ms", "p99_ms", "failures", "threads",
           "server_cores", "locust_cores", "cpu_model", "logical_cores", "ram_gb", "commit", "power_plugged",
           "max_batch_size", "max_wait_ms", "ort_version", "onnx_sha", "omp_wait_policy", "other_cpu_cores", "max_gap_s"]
-MAX_GAP_S, ATTEMPTS = 3, 3  # Locust logs a stats row every second; a longer gap means the machine stalled
 
 
 def onnx_sha(model: str, backend: str) -> str:
     if backend == "torch":
         return ""
     return hashlib.sha256(onnx_path(model, FOLDERS[backend]).read_bytes()).hexdigest()[:12]
-
-
-def cpu_seconds() -> dict[int, float]:
-    """user+system CPU-seconds per pid; processes that vanish or refuse access are skipped."""
-    out = {}
-    for p in psutil.process_iter():
-        try:
-            t = p.cpu_times()
-            out[p.pid] = t.user + t.system
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-    return out
-
-
-def other_cpu_cores(before: dict[int, float], after: dict[int, float], server_pids: set[int], wall_s: float) -> float:
-    """Only pids alive at both snapshots count, which drops Locust (started and finished in between); the
-    System Idle Process (pid 0) is not work. Pid reuse inside one window is ignored."""
-    return sum(max(after[p] - before[p], 0.0) for p in before.keys() & after.keys()
-               if p not in server_pids and p != 0) / wall_s
 
 
 def main():

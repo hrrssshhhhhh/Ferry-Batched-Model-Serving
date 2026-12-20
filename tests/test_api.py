@@ -268,3 +268,42 @@ def test_deeply_nested_json_is_400_not_500():
     with client() as c:
         r = c.post("/predict/dummy", content=b"[" * 30_000, headers={"content-type": "application/json"})
     assert r.status_code == 400
+
+
+def test_batch_workers_split_torch_threads(monkeypatch):
+    import torch
+
+    class ThreadCount(DummyModel):
+        def predict(self, batch):
+            self.seen = torch.get_num_threads()
+            return super().predict(batch)
+
+    before = torch.get_num_threads()
+    monkeypatch.setenv("FERRY_MODE", "batched")
+    monkeypatch.setenv("FERRY_TORCH_THREADS", "4")
+    monkeypatch.setenv("FERRY_BATCH_WORKERS", "2")
+    m = ThreadCount()
+    try:
+        with TestClient(create_app({"dummy": m})) as c:
+            h = c.get("/health").json()
+            assert c.post("/predict/dummy", json={"text": 1}).status_code == 200
+    finally:
+        torch.set_num_threads(before)
+    assert h["batch_workers"] == 2 and h["torch_threads"] == 4
+    assert m.seen == 2  # each worker thread runs on 4 // 2
+
+
+@pytest.mark.parametrize("backend", ["onnx", "onnx-int8"])
+def test_onnx_with_several_batch_workers_fails_at_startup(monkeypatch, backend):
+    monkeypatch.setenv("FERRY_MODE", "batched")
+    monkeypatch.setenv("FERRY_BACKEND", backend)
+    monkeypatch.setenv("FERRY_BATCH_WORKERS", "2")
+    with pytest.raises(ValueError, match="FERRY_BATCH_WORKERS"):
+        create_app({"dummy": DummyModel()})
+
+
+def test_batch_workers_check_skipped_in_naive_mode(monkeypatch):
+    monkeypatch.setenv("FERRY_MODE", "naive")
+    monkeypatch.setenv("FERRY_BACKEND", "onnx")
+    monkeypatch.setenv("FERRY_BATCH_WORKERS", "2")
+    create_app({"dummy": DummyModel()})  # naive mode never starts batch workers

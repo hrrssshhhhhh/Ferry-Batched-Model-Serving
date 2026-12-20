@@ -31,3 +31,7 @@ loadtest/data/*.jpg
 
 # Phase 4 accuracy/calibration data (scripts/fetch_eval_data.py)
 /data/
+
+# Diagnostic outputs (scripts/diagnostics/; the Dec 20 data is in results/raw/diag_2026-12-20/)
+scripts/diagnostics/*.json
+scripts/diagnostics/*.jsonl

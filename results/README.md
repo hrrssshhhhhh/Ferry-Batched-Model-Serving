@@ -65,6 +65,8 @@ What this shows, and no more:
 - With limits on, the 200 rate under overload is below the closed-loop max: 68-84 req/s vs about 140 for DistilBERT, about 20 vs 22.5 for ResNet. Rejecting cost work too: in the server at 993f1a8 each request was decoded/tokenized before the queue check, and the event loop handles 280 req/s. The two DistilBERT limits-on runs differ by about 20% in 200/s and 2x in p95, so treat single numbers loosely.
 - Limits off: nothing is rejected but every request waits 12-17 s. Once responses take longer than the 5 s send period, each user sends its next request as soon as the last returns, so the load becomes closed loop and the 2x arrival rate was not reached (98 and 16.5 req/s). These rows show the latency cost of an unbounded queue, not behavior at 2x. DistilBERT limits-off gave more 200/s (97.6) than limits-on; a likely reason (not tested) is the rejection overhead above.
 
+**Correction (2026-12-20).** The "rejection overhead" explanation in the two bullets above is wrong, and so is the setup's "arrivals are even". The low limits-on 200 rate was a load-generator artifact: Locust starts `floor(spawn_rate)` users together on each 1 s tick and `constant_throughput` keeps each user's phase, so the open loop arrived as one burst per second, not a steady rate. With limits on, each burst filled the queue, the rest got 429, the server drained the admitted requests and then sat idle until the next burst. Limits off absorbed the bursts in the unbounded queue, which is why it served more. The fix took two commits: 3c602af spread each user's first request, and 826f26b stopped Locust's pacing clock from pulling users back into their bursts after that; see "How Experiment 4 was fixed" under Phase 6 below. `overload.csv`, `overload_rerun.csv` and `overload_rerun_distilbert.csv` carry the same burst artifact: "no crash, no 5xx, no connection errors" still stands (bursts are a harder load than a steady rate), but their 429 and 504 counts were measured under bursts, and their limits-on 200/s understates what the server serves at a steady 2x rate. The ResNet queue bound of 24 and the "about 20 / 84 req/s under overload" figures in the main README's sizing rule come from these runs too. The old text is kept as recorded.
+
 Two settings had to change from the README's server command for this test to measure the queue:
 - `--limit-concurrency 512` counts open connections, and each Locust user keeps one open. A 25 s DistilBERT probe at 1,400 users with 512 got 4,402 Uvicorn 503s out of 7,000 requests. Not used for the table.
 - Uvicorn's default keep-alive timeout is 5 s, the same as each user's send period, so the server closed idle connections just as clients reused them. A 30 s probe with the default got 117 connection resets/aborts out of 8,383 requests, in bursts; with `--timeout-keep-alive 30` it got none. Real clients with a different request pattern would see this less, but any client reusing a connection idle for about 5 s can hit it.
@@ -186,3 +188,199 @@ uv run python -m scripts.run_onnx --models resnet50 --backends onnx-int8 --repea
 uv run python -m scripts.run_swap --control
 uv run python -m scripts.run_swap
 ```
+
+## Background CPU before Phase 6
+
+`scripts/probe_background.py`: no server; 30 s idle, then 10 busy-loop processes pinned to cores 0-9 for 60 s three ways (start/end snapshots only, as `run_onnx.py` does; plus a `psutil.process_iter()` sweep every 2 s; snapshots only again), CPU of all other processes in cores. Two runs, laptop on AC, Docker Desktop with no containers, Chrome and VS Code open.
+
+| phase (other-process cores) | run 1 | run 2 |
+|---|---|---|
+| idle | 2.31 (WmiPrvSE 1.44) | 1.07 (WmiPrvSE 0.32) |
+| load, snapshots only | 2.15 (WmiPrvSE 0.81) | 1.13 (WmiPrvSE 0.26) |
+| load + 2 s process sweep | 1.46 (WmiPrvSE 0.54) | 1.67 (WmiPrvSE 0.34) |
+| load, snapshots only (repeat) | 2.29 (WmiPrvSE 0.91) | 2.02 (WmiPrvSE 0.30; claude.exe 0.68) |
+
+Findings:
+- `WmiPrvSE` did not rise with a plain CPU load, and the 2 s sweep did not raise it above the snapshot-only phases (run 1: 1.44 idle vs 0.81-0.91 under load; run 2: 0.26-0.34 in every phase). So the harness's start/end snapshots, which the snapshot-only phases match, are not the cause. Two runs differing by 4x (idle 1.44 vs 0.32) and one run of each phase: this rules out a strong CPU-load or sweep effect, not a small one. Its CPU is bursty (0.3-1.4 cores in these runs).
+- The WMI-Activity log (readable without admin) shows the callers: Dell agents (`Dell.TechHub.Diagnostics.SubAgent`), `SecurityHealthService` (Win32_DeviceGuard), `NVDisplay.Container`, and several now-exited clients running process-start event subscriptions and BitLocker volume queries every few seconds. The hot host process serves the Provider_DiagnosticsServices / PlatformBios (`wmiprov.dll`) providers; the one client behind each burst was not isolated (event log gives no CPU per client).
+- Other steady users: `MsMpEng` (Defender) 0.1-0.25, VS Code 0.1-0.35, `svchost` 0.1-0.4, `System` 0.1-0.3, `MemCompression` up to 0.4, `XtuService` 0.05.
+- So most of the 2.3-4.1 cores in Phase 4 is probably the machine's baseline plus bursts (the Phase 4 runs also had Locust, whose children are excluded). Idle total here is already 1.1-2.3 cores. Not tested: WmiPrvSE under a real inference server plus Locust (Phase 4 saw about 1.9 cores there; the busy loops reached 1.4 at most, and that was at idle), so a reaction to network or process-start activity is not ruled out. Phase 6 runs record `other_cpu_cores` and the top process, which will show it.
+
+For benchmark runs: quit Chrome, VS Code and the Dell apps (TechHub, SupportAssist, Alienware Command Center) if possible; services stay on. Keep recording `other_cpu_cores`; compare runs only within the same session.
+
+## Phase 6: the five experiments
+
+Setup for every experiment: same machine as above, server on logical cores 0-9, Locust on 10-11, on AC, preflight once per experiment (AC, idle cores), `power_plugged` re-read for every run. One entry point, `scripts/run_experiments.py`, at commit 56e79c1 (the final Experiment 4 run at 826f26b, see its section). A fresh server per run, 30 s warm-up discarded, 60 s measured, closed loop (`wait_time = 0`) except Experiment 4, varied inputs, cache off, rate limit off, PyTorch backend unless Experiment 5, spin-waiting off (the server default since Phase 4). Defaults unless the experiment varies them: batched mode, `max_batch_size` 8, `max_wait_ms` 5, 10 torch threads, 1 batch worker, 50 users. **3 repeats per point**, repeats as the outer loop (every point runs once before any point runs twice), so a slow drift over the night hits every point alike. Tables give the **median of the 3 runs**; every run is in the CSVs.
+
+The whole grid ran overnight from 2026-12-19 17:13 to 2026-12-20 00:35: 216 rows, 0 rows with an error, 0 retried (`attempts` is 1 in every row), largest gap in Locust's per-second history 2 s (the harness repeats a run over 3 s). Background CPU (`other_cpu_cores`, CPU of every process except the server and Locust, in cores; mostly `WmiPrvSE` and Defender) was 0.31-4.10 cores in exp1 (median 2.38), 0.38-3.24 in exp2 (1.10), 0.38-1.28 in exp3 (0.64), 1.99-3.35 in exp5 (2.26). Runs with more than 3 cores of background load are called noisy below: 23 of 120 in exp1, 2 of 30 in exp2, 0 of 36 in exp3, 2 of 18 in exp5. They are kept in the medians.
+
+Reproduce one experiment (the harness refuses to overwrite a CSV, so move the published one first; needs at least 12 logical cores, since the core split is fixed):
+```
+uv run python scripts/make_loadtest_data.py
+mv results/exp1_batching.csv results/exp1_batching.published.csv
+uv run python -m scripts.run_experiments exp1          # or exp2 / exp3 / exp4 / exp5 / all
+uv run python scripts/plot_results.py                  # results/plots/*.png
+```
+
+### Experiment 1: batching on vs off (`exp1_batching.csv`)
+
+![Experiment 1: throughput vs users, naive vs batched](plots/exp1_throughput_vs_users.png)
+
+Modes: **naive** = no batcher, each request its own model call on 1 torch thread, many in parallel (a plain `def` route in Starlette's thread pool; this is the "tuned naive" server of Phases 1-4, not a one-at-a-time server). **batched** = one batch worker using all 10 threads. **multi-N** = `FERRY_BATCH_WORKERS=N`, up to N batches per model at once, each on 10 / N threads. Users 1, 10, 50, 100, 200.
+
+Median req/s (median p95 in ms):
+
+| model | users | naive | batched | multi-2 | multi-5 |
+|---|---|---|---|---|---|
+| resnet50 | 1 | 10.29 (110) | 14.77 (92) | 16.94 (80) | 12.71 (93) |
+| resnet50 | 10 | **36.39** (300) | 28.18 (370) | 29.53 (490) | 32.32 (670) |
+| resnet50 | 50 | 30.24 (2,100) | 28.86 (2,000) | 31.06 (2,000) | 30.12 (2,200) |
+| resnet50 | 100 | 30.32 (3,800) | 28.93 (3,600) | 30.47 (3,700) | 29.94 (3,800) |
+| resnet50 | 200 | 30.32 (7,300) | 28.33 (7,200) | 30.30 (6,800) | 29.83 (6,900) |
+| distilbert | 1 | 43.93 (32) | 32.43 (41) | 33.86 (39) | 31.60 (42) |
+| distilbert | 10 | 125.33 (99) | 143.05 (88) | 148.74 (94) | 148.61 (120) |
+| distilbert | 50 | 122.14 (490) | 147.61 (410) | 168.48 (370) | **197.88** (360) |
+| distilbert | 100 | 120.83 (920) | 147.95 (760) | 166.56 (690) | 197.06 (630) |
+| distilbert | 200 | 121.10 (1,800) | 145.96 (1,500) | 169.19 (1,300) | 197.19 (1,100) |
+
+p99 at 200 users (ms): ResNet-50 naive 12,000, batched 7,200, multi-2 7,000, multi-5 7,100; DistilBERT naive 5,000, batched 1,500, multi-2 1,300, multi-5 1,200.
+
+Result line: **Batching raised DistilBERT peak throughput from 125.3 (naive) to 148.0 req/s with one batch worker (1.18x) and to 197.9 req/s with 5 batch workers (1.58x). For ResNet-50 it did not: naive peaked at 36.4 req/s, batched at 28.9 (0.80x), multi-5 at 32.3.**
+
+What this shows, and no more:
+- DistilBERT: batching wins from 10 users up, and running several smaller batches in parallel wins more: at 50 users multi-5 (5 workers x 2 threads) gave 197.88 req/s, 1.34x one worker on 10 threads and 1.62x naive, with lower p95 (360 vs 410 vs 490 ms).
+- ResNet-50: naive peaks at 10 users (36.39, all three runs 35.75-36.71), then settles at about 30.3 from 50 users up; batched stays at 28.2-28.9. At 50 users batched / naive is 0.95x, multi-2 / naive 1.03x (30.97-31.36 vs 30.05-30.60; every naive run there had more than 3 background cores). Splitting the 10 threads across workers recovers the batched shortfall and roughly matches naive from 50 users up (1.00-1.03x), but no batched mode comes near naive's 36.39 peak at 10 users.
+- Batching does buy a shorter tail under heavy load: at 200 users ResNet-50 naive p99 was 12,000 ms against 7,200 batched, with p95 about the same; DistilBERT 5,000 vs 1,500. Why naive's p99 is so much worse than its p95 was not investigated.
+- 1 user: there is nothing to batch, so this compares 10 threads on one request (batched) with 1 thread (naive). ResNet-50 is faster on 10 threads (14.77 vs 10.29), DistilBERT on 1 (43.93 vs 32.43). One DistilBERT batched 1-user run gave 50.13 req/s against 31.48-32.43 in the other two; that run had 0.31 cores of background load against 2.38-2.65. 1-user runs can move by about 50% between repeats (the fast outlier was the run with the least background load), so read that row loosely.
+- Noisy runs: 23 of 120 rows had more than 3 background cores (3.06-4.10). They are all 9 ResNet naive runs at 50-200 users, 13 other ResNet runs at 50-200 users, and one DistilBERT batched run at 50 users. The ResNet naive spread stays small (30.05-30.60 at 50 users), but naive may be slightly understated there.
+- Average batch at 10 users was 5.0 for one worker, 2.2-2.9 for multi-2 and 1.35-1.50 for multi-5: more workers means a free worker picks up whatever is waiting, so batches are smaller at light load. From 50 users up every batched mode forms batches of 7.4-8.0.
+
+### Experiment 2: batch size (`exp2_batch_size.csv`)
+
+![Experiment 2: throughput and p95 vs max batch size](plots/exp2_batch_size.png)
+
+Batched, 1 worker, wait 5 ms, 50 users, `max_batch_size` 1, 4, 8, 16, 32. Median req/s (min-max), median p95 (ms), median average batch formed:
+
+| max batch | resnet50 req/s | p95 | avg batch | distilbert req/s | p95 | avg batch |
+|---|---|---|---|---|---|---|
+| 1 | 20.72 (19.60-22.07) | 2,500 | 1.00 | 86.25 (74.94-86.87) | 610 | 1.00 |
+| 4 | 28.43 (25.76-30.46) | 1,900 | 4.00 | 136.96 (117.32-137.46) | 420 | 4.00 |
+| 8 | 28.06 (26.28-28.84) | 2,000 | 8.00 | 145.18 (127.91-148.28) | 420 | 7.99 |
+| 16 | 26.11 (25.52-26.99) | 2,400 | 15.92 | 143.82 (143.23-154.21) | 450 | 15.96 |
+| 32 | 25.03 (24.22-25.42) | 2,100 | 24.77 | 148.14 (137.88-151.77) | 370 | 24.96 |
+
+Result line: **Batch size 4-8 gave the best ResNet-50 throughput (28.4 / 28.1 req/s) under a 2,000 ms p95 budget, and 8-32 the best DistilBERT throughput (144-148 req/s) with p95 at most 450 ms, at 50 users. Batch 1 was 27% (ResNet-50) and 42% (DistilBERT) below the best.**
+
+What this shows, and no more:
+- The clear finding is that batch 1 is worst for both models. Between 4 and 32 the medians differ by less than the run-to-run spread, so no single best size is claimed. ResNet-50 drifts down above 8 (26.11 at 16, 25.03 at 32).
+- Batch 32 never fills at 50 users (average 24.6-25.0): with roughly one batch running and one forming, 50 users cannot fill two batches of 32.
+- DistilBERT run 0 was slower than runs 1-2 at every batch size (for example 127.91 vs 145.18-148.28 at batch 8) and had more background load (1.05-2.22 cores vs 0.38-0.64). The medians come from runs 1-2 in practice. 2 noisy rows (ResNet batch 16 and 32, run 0, 3.06 and 3.24 cores).
+
+### Experiment 3: max wait (`exp3_wait.csv`)
+
+![Experiment 3: throughput vs p95 for each max wait](plots/exp3_wait.png)
+
+Batched, 1 worker, batch 8, 50 users, `max_wait_ms` 0, 2, 5, 10, 20, 50. Median req/s (min-max), median p95 (ms):
+
+| max wait (ms) | resnet50 req/s | p95 | distilbert req/s | p95 |
+|---|---|---|---|---|
+| 0 | 29.62 (29.41-29.75) | 1,900 | 147.65 (146.34-148.75) | 410 |
+| 2 | 29.15 (28.49-29.35) | 2,000 | 149.29 (148.85-149.94) | 400 |
+| 5 | 29.19 (28.42-29.97) | 2,000 | 149.18 (148.72-149.52) | 410 |
+| 10 | 29.72 (29.29-29.91) | 1,900 | 147.34 (146.51-147.49) | 410 |
+| 20 | 29.54 (29.37-29.57) | 1,900 | 148.26 (147.48-150.30) | 410 |
+| 50 | 29.61 (29.08-29.62) | 1,900 | 147.77 (147.23-150.63) | 410 |
+
+Result line: **Waiting 10 ms traded +0 ms p95 latency for +0.3% (ResNet-50) and -0.2% (DistilBERT) throughput against no wait at 50 users: no measurable effect.**
+
+What this shows, and no more:
+- At 50 closed-loop users the queue always held about 33 requests and every batch was full (average 7.97-8.00), so the batcher never had to wait: the size limit closed every batch before any wait timer could matter. This experiment cannot show the latency/throughput trade-off of waiting; that needs light load (a few users, or an open-loop rate below capacity), which was not run.
+- This was the cleanest session of the night: background load 0.38-1.28 cores, no noisy rows, min-max spreads within 3% except ResNet-50 at wait 5 (28.42-29.97, 5%).
+
+### Experiment 4: backpressure at 2x load (`exp4_backpressure.csv`)
+
+![Experiment 4: non-200 answers and p99 over time, limits on vs off](plots/exp4_backpressure.png)
+
+Setup: open loop (`ResnetOpenUser` / `DistilbertOpenUser`, one request per user every 5 s) at 2x the Experiment 1 batched peak: 57.8 req/s for ResNet-50 (289 users) and 296 req/s for DistilBERT (1,480 users). Each user waits a random 0-5 s before its first request and then restarts Locust's pacing clock, so arrivals are spread over time (commits 3c602af and 826f26b; see "How Experiment 4 was fixed" below). Limits on = the defaults, queue 64 for both models and queue timeout 2 s (not the ResNet-50 queue of 24 from Phase 3); limits off = queue 100,000, timeout 600 s. 3 repeats, server and load generator at commit 826f26b, run on 2026-12-20 from 17:32. All 12 rows: `attempts` 1, largest gap in Locust's history 2 s or less, on AC.
+
+Background load was higher than in the earlier day run: `other_cpu_cores` 1.57-2.74 in 10 of 12 rows and 0.77 in the other two (one of them is the first row, ResNet-50 limits on). That is under the 3-core "noisy" mark used for every other experiment, and it hit limits on and off alike, but absolute rates are lower than in the earlier runs (limits-off DistilBERT served 114.45 req/s here vs 128.47 in the 15:59 run). Compare limits on with limits off within this table only.
+
+Reading the CSV: `req_per_s` counts every answer including 429s (it is the arrival rate as answered), and `failures` counts only 504s (429 is not a Locust failure). The table gives served 200s per second (`n_200` / 60 s) and the 429 and 504 counts separately. Median of 3 runs (min-max):
+
+| model | limits | arrival req/s (target) | 200s per s | 429 | 504 | p50 / p99 of 200s (ms) |
+|---|---|---|---|---|---|---|
+| resnet50 | on | 54.53 (54.49-54.60) of 57.8 | 25.85 (25.33-28.43) | 1,208 (1,172-1,211) | 492 (376-514) | 2,100 / 2,300 |
+| resnet50 | off | 24.11 (23.73-24.46) | 23.85 (23.45-24.25) | 0 | 0 | 10,000 / 11,000 (10,972-11,000) |
+| distilbert | on | 283.53 (283.38-284.40) of 296 | 118.93 (117.17-119.72) | 9,808 (9,801-9,954) | 0 | 630 (620-640) / 940 (880-990) |
+| distilbert | off | 114.96 (112.61-118.78) | 114.45 (112.27-118.50) | 0 | 0 | 11,000 / 11,674 (11,000-12,000) |
+
+In all 12 runs: 0 other 5xx, 0 connection errors, server alive at the end.
+
+Result line: **At 2x load with limits on, the server stayed up in all 12 runs (0 crashes, 0 5xx other than 504, 0 connection errors) and kept the p99 of served requests at 0.88-0.99 s (DistilBERT) and 2.3 s (ResNet-50), against 11-12 s and 11 s with limits off, where nothing was rejected but every request waited; it served no fewer requests doing so (DistilBERT 118.93 vs 114.45 req/s, ResNet-50 25.85 vs 23.85).**
+
+What this shows, and no more:
+- Limits off never reached 2x. Once replies take longer than the 5 s send period, each user sends its next request as soon as the last one returns, so the load turns closed loop at about the server's capacity (arrival about equal to the served rate). Those rows show what an unbounded queue costs in latency (p50 10-11 s), not what happens at 2x arrivals.
+- Limits on got 94-96% of the target arrival rate (54.49-54.60 of 57.8, 283.38-284.40 of 296), not 100%: users start over a 5 s spawn ramp and then wait 0-5 s, all inside the 60 s window. The table reports the measured arrival. The first 10 s window of the timeline shows the ramp (fewer 429s).
+- DistilBERT, limits on: 57.7-58.6% of requests got 429, 0 got 504, and it served at least as much as limits off (median 118.93 vs 114.45; the ranges 117.17-119.72 and 112.27-118.50 overlap, so "about the same" is the safe reading). Backpressure here buys a sub-second tail at no throughput cost.
+- ResNet-50, limits on: 36.0-37.3% got 429 and 11.6-15.9% got 504 (376-514 per run). With arrivals spread out the 64-slot queue stays full (average queue length 53-54 in the CSV), and 64 is deeper than ResNet-50 drains in 2 s at about 26 req/s (26 x 2 - 16 for the running and collecting batches leaves room for about 36), so requests at the back time out instead of being turned away. Phase 3 showed that `FERRY_MAX_QUEUE_SIZE_RESNET50=24` turns those 504s into 429s (0 504s in two runs; see the Phase 3 re-run above, measured under the burst artifact); this run used 64 and does not test 24. The 504 share is higher than in the 15:59 run (8.0-8.7%); a likely reason, not tested: that run's arrivals still bunched (see below), so the queue emptied between bunches.
+- ResNet-50 limits on served about 8% more than limits off (25.85 vs 23.85; the ranges do not overlap). Why is not investigated.
+- The timeline plot shows both effects are steady after the ramp: with limits on, 429s and p99 stay flat from the 20 s window; with limits off, p99 sits at 10-12 s from the first window. Most runs have 5 timeline windows (10-50 s) and one has 6, so most lines stop at 50 s; not investigated.
+
+#### How Experiment 4 was fixed
+
+Experiment 4 was run three times. Only the third run is a result; the first two are kept as the record of what went wrong.
+
+| run | when, commit | what the load really was | DistilBERT limits on vs off, 200s per s (medians of 3) | CSVs |
+|---|---|---|---|---|
+| 1 | overnight Dec 19-20, 56e79c1 | one burst per second | 81.90 vs 110.00 | `exp4_burst_artifact/` |
+| 2 | Dec 20 15:59, ae10717 | first request spread, later ones bunched again | 96.70 vs 128.47 | `exp4_partial_fix/` |
+| 3 | Dec 20 17:32, 826f26b | spread out (checked with send times) | 118.93 vs 114.45 | this table |
+
+Rates from different sessions are not comparable (the machine's background load and speed changed); the comparison that matters is limits on vs off within each run.
+
+Step 1: bursts (run 1). Locust 2.48 dispatches `floor(spawn_rate)` users at once on each 1 s tick (`locust/dispatch.py`, lines 212-214), and `constant_throughput(0.2)` keeps each user's phase from then on. So users spawned on the same tick fired together forever, and the "steady 296 req/s" arrived as one burst of about 296 requests per second. With limits on, the server admitted about 80 per burst (the queue of 64 plus the batch being collected and the batch running), answered the rest 429, drained the admitted requests and then had nothing to do until the next burst. Limits off kept every request in the unbounded queue, so it was never idle and served more. Fix 3c602af: `OpenUser.on_start` sleeps `random.uniform(0, 5)` s before the first request. A same-session check (DistilBERT, 2x, one run each; ledger, and `results/raw/diag_2026-12-20/exp4_diag.jsonl` / `exp4_diag_jitter.jsonl`) raised limits on from 82.3 to 102.8 served req/s.
+
+Step 2: the fix only spread the first request (run 2). Run 2 still had limits on below limits off (96.70 vs 128.47), and a diagnostic at 16:20 (`results/raw/diag_2026-12-20/exp4_diag_night.jsonl`, DistilBERT, limits on, 150 req/s, only about 17% above what limits off served) still shed 45-46% of requests (4,139 and 4,044 of 9,000) while serving 81.0 and 82.6 req/s on 2.0-2.1 server cores; the server's own `/metrics` counts matched Locust's exactly. To see why, I recorded both ends on the same clock (`time.perf_counter`, which is system-wide on Windows): `scripts/diagnostics/diagapp.py` wraps the app and logs the server-side arrival time and status of every `/predict` plus, every ~5 ms, the queue length, batches in flight and event-loop lag; `scripts/diagnostics/clientlog_locustfile.py` logs Locust's send times. At 150 req/s, before the second fix (numbers from the analysis recorded in the ledger and in commit 826f26b's message; the client log of this run was later overwritten, the server-side dump survives as `results/raw/diag_2026-12-20/shed_dump.json`, git-ignored):
+- Client send times were as bursty as server arrivals: variance/mean of requests per 100 ms about 100 (1 for evenly random arrivals), a near-silence of 0.5-0.9 s every second, and 85% of sends in the first 0.1 s of each second. So the bunching came from the client, not from the server's event loop.
+- The batcher sat idle with an empty queue 19% of the time; 79-83 req/s were served and 45-47% got 429, with the server on 2.0-2.1 cores.
+
+The cause: `constant_throughput` paces from `_cp_last_run`, which Locust sets when the user is created (`locust/user/users.py`, line 151). The first wait after the random sleep therefore subtracted that sleep, and every user fell back into its spawn cohort after one request. Fix 826f26b: reset `self._cp_last_run` at the end of `on_start`. Same setup after the fix (`shed2_dump.json`, `shed2_sent.json`, after the first 10 s of ramp; ledger and commit message): variance/mean 1.0 at the client and 1.3 at the server, the batcher never idle with an empty queue, 133 req/s served and 11% 429.
+
+A final check after the fix (`results/raw/diag_2026-12-20/exp4_diag_fixed.jsonl`, `scripts/diagnostics/exp4_diag_fixed.py`, DistilBERT, limits on): at a 150 req/s target (measured arrival 143.45 and 143.74) it served 131.5 and 125.6 req/s with 691 and 1,032 429s on about 4.0-4.2 server cores; at the 296 target (arrival 283.93) it served 122.1. So the "limits on sheds below capacity" question from run 2 is answered: it was the load generator, not the server.
+
+The lesson for the method: run 2 looked like a fix because the headline number moved in the right direction (81.9 -> 96.70). Only a direct measurement of what the client sent showed the arrivals were still bunched.
+
+### Experiment 5: PyTorch vs ONNX Runtime vs INT8 (`exp5_backends.csv`)
+
+![Experiment 5: latency by backend](plots/exp5_backends.png)
+
+Batched, 1 worker, batch 8, wait 5 ms, 10 threads, 50 users; backend order rotated each repeat. Accuracy from `accuracy.csv` (Phase 4: Imagenette validation 3,925 images, SST-2 validation 872 sentences).
+
+| model | backend | req/s median (min-max) | p50 / p95 / p99 (ms) | req/s vs torch | top-1 |
+|---|---|---|---|---|---|
+| resnet50 | torch | 26.23 (26.10-26.48) | 1,800 / 2,200 / 2,300 | 1.00x | 87.18% |
+| resnet50 | onnx (fp32) | 54.28 (53.77-54.42) | 880 / 1,000 / 1,100 | 2.07x | 87.18% |
+| resnet50 | onnx-int8 (static) | 146.44 (146.31-146.57) | 330 / 390 / 430 | 5.58x | 87.44% |
+| distilbert | torch | 129.28 (128.61-137.53) | 380 / 490 / 550 | 1.00x | 91.06% |
+| distilbert | onnx (fp32) | 152.07 (144.75-153.43) | 330 / 400 / 440 | 1.18x | 91.06% |
+| distilbert | onnx-int8 (dynamic) | 272.66 (269.94-274.17) | 180 / 220 / 280 | 2.11x | 90.25% (batch 1) / 90.14% (batch 8) |
+
+Result line: **INT8 cut p95 latency by 82% for ResNet-50 (2,200 -> 390 ms) with no measurable accuracy loss (+0.26 points top-1, noise), and by 55% for DistilBERT (490 -> 220 ms) at a 0.81-0.92 point accuracy loss, at 50 closed-loop users.** Against the faster PyTorch runs of Experiment 3 (same settings, p95 2,000 and 410 ms) the cuts are 80% and 46%; see the third bullet.
+
+What this shows, and no more:
+- In a closed loop with a fixed 50 users, latency is about users / throughput (Little's law), so these latency cuts are the throughput gains seen from the user's side, not the time of one forward pass.
+- The ONNX and INT8 numbers repeat Phase 4 within 0-6% (ResNet onnx 54.28 vs 51.0, int8 146.44 vs 141.7; DistilBERT onnx 152.07 vs 152.8, int8 272.66 vs 272.3).
+- The PyTorch rows are lower than the same settings elsewhere that night (DistilBERT 129.28 here vs 145-149 in exp1-3; ResNet 26.23 vs 28-29.7), so the "vs torch" ratios here are probably on the high side. Against exp3's identical wait-5 point (29.19 and 149.18 req/s), ResNet-50 INT8 is 5.02x and DistilBERT INT8 1.83x. Every exp5 run had 1.99-3.35 background cores; the 2 noisy rows are both ResNet torch (3.03 and 3.35).
+- Accuracy caveats from Phase 4 still apply: ResNet INT8 was calibrated and tested on the same 10 Imagenette classes, and dynamic INT8 changes 17 of 872 DistilBERT labels between batch 1 and batch 8.
+
+### How the Phase 2 and Phase 4 conclusions changed
+
+- **Naive baselines re-recorded** (Phase 4 open question): Experiment 1's naive runs have spin-waiting off and 3 repeats. At 50 users: ResNet-50 30.24 req/s (Phase 4: 29.9), DistilBERT 122.14 (Phase 4: 118.2). The Phase 1 single-run tuned-naive values (18.9 and 80.9) are confirmed wrong.
+- **Batched vs naive, one worker, 50 users:** ResNet-50 0.95x (Phase 4: 0.93x; Phase 2 with spinning on: 0.79x), DistilBERT 1.21x (Phase 4: 1.21x). The Phase 4 conclusion holds: on this CPU one batch on 10 threads does not beat ten 1-thread requests for ResNet-50, and gains about 20% for DistilBERT.
+- **Several smaller batches in parallel** (the Phase 4 hypothesis "one call over 10 threads scales worse than several smaller calls"): supported for DistilBERT, where 5 workers x 2 threads gave 1.34x one worker. For ResNet-50, 2 workers gave 1.08x one worker, which closes the gap to naive but does not pass it. The padding hypothesis for DistilBERT was not tested.
+- **Batch size and wait:** at 50 users, any batch size from 4 up is about equally good and the wait setting does not matter, because batches fill instantly. The Phase 2 settings probe (batch 4 or 16 no better than 8) is consistent with this.
+- **Overload (Phase 3):** see the correction note under "Phase 3 overload"; the Phase 3 limits-on throughput numbers carry the same burst artifact as the first Experiment 4 run. With arrivals spread out (Experiment 4, run 3), limits on served as much as limits off.
+
+### Tunnel smoke test (`tunnel_smoke.csv`; not a benchmark)
+
+The public profile (Cloudflare quick tunnel -> Caddy path filter -> api) checked from the laptop on 2026-12-20. Through the tunnel: `/health` 200, `/predict/distilbert` 200; `/metrics`, `/admin/models`, `/docs` and `/openapi.json` 404 (path filter); a request carrying its own `CF-Connecting-IP` got 403 from Cloudflare. Rate limit at 30 per minute: 70 parallel predicts gave 13 x 200 and 57 x 429 with `Retry-After: 60` (probably because the window already held earlier requests: an earlier run of 41 sequential requests in the same session got no 429, likely because it straddled a minute boundary, and the window is a calendar minute). Locust, 5 users, 30 s, rate limit raised to 100,000 for the run: 897 requests, 0 failures; DistilBERT p50 110 ms / p99 400 ms, ResNet-50 p50 250 ms / p99 790 ms. These latencies include the internet round trip through Cloudflare, so they say the public path works, not how fast the server is.

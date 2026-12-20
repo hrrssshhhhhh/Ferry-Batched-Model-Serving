@@ -2,8 +2,10 @@ services:
   api:
     build: .
     stop_grace_period: 35s  # > uvicorn --timeout-graceful-shutdown 30
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]  # host only: the tunnel reaches the api through `filter`, not this port
     environment:
+      FERRY_RATE_LIMIT_PER_MIN: ${FERRY_RATE_LIMIT_PER_MIN:-}
+      FERRY_TRUSTED_PROXY: filter  # CF-Connecting-IP is believed only from this container
       FERRY_REDIS_URL: redis://redis:6379/0
       FERRY_ADMIN_TOKEN: ${FERRY_ADMIN_TOKEN:-}
     volumes:
@@ -19,6 +21,22 @@ services:
 
   redis:
     image: redis:7-alpine
+
+  # Public demo (docker compose --profile public up -d --build): quick tunnel -> filter -> api. See docs/DEPLOY.md.
+  filter:
+    profiles: ["public"]
+    image: caddy:2.10.2-alpine
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - api
+
+  cloudflared:
+    profiles: ["public"]
+    image: cloudflare/cloudflared:2026.9.3
+    command: tunnel --no-autoupdate --url http://filter:8080
+    depends_on:
+      - filter
 
   prometheus:
     image: prom/prometheus:v3.17.0

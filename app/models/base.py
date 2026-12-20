@@ -12,6 +12,14 @@ def configure_torch_threads() -> int:
     return torch.get_num_threads()
 
 
+def set_thread_torch_threads(n: int) -> None:
+    """Set the intra-op thread count of the calling thread only (OpenMP keeps it per thread)."""
+    torch.set_num_threads(n)
+    # ATen also stores n process-wide, and a thread's first torch op re-reads that global value. Reading the count
+    # now does that first-op init here, so a later set_num_threads in another thread cannot override this one.
+    torch.get_num_threads()
+
+
 class Model(ABC):
     name: str
     version: str  # part of the cache key: change it whenever outputs for the same input can change

@@ -1,6 +1,8 @@
 import asyncio
+import gc
 import threading
 import time
+import weakref
 
 import pytest
 
@@ -16,6 +18,7 @@ class EchoModel(Model):
 
     def __init__(self, delay=0.0):
         self.delay = delay
+        self.gate = None  # a threading.Event: predict blocks until it is set
         self.batch_sizes = []
         self.running = 0
         self.max_running = 0
@@ -34,6 +37,8 @@ class EchoModel(Model):
             self.batch_sizes.append(len(batch))
         try:
             time.sleep(self.delay)
+            if self.gate is not None:
+                self.gate.wait(5)
             if any(x < 0 for x in batch):
                 raise ValueError("bad item")
             return list(batch)
@@ -110,6 +115,28 @@ def test_bad_item_fails_only_itself_and_loop_survives():
     res, later = run(with_batcher(m, 8, 50, body))
     assert [r[0] if isinstance(r, tuple) else type(r) for r in res] == [{"value": 1}, {"value": 2}, ValueError, {"value": 3}, {"value": 4}]
     assert later[0] == {"value": 9}
+
+
+def test_error_outside_model_call_fails_callers_instead_of_hanging():
+    calls = []
+
+    def on_batch(size):
+        calls.append(size)
+        if len(calls) == 1:
+            raise RuntimeError("metrics broke")
+
+    async def body():
+        b = Batcher(EchoModel(), 8, 5, on_batch=on_batch)
+        b.start()
+        try:
+            first = await asyncio.wait_for(asyncio.gather(b.submit(1), b.submit(2), return_exceptions=True), 2)
+            return first, await asyncio.wait_for(b.submit(3), 2)
+        finally:
+            await b.stop()
+
+    first, later = run(body())
+    assert [type(r) for r in first] == [RuntimeError, RuntimeError]
+    assert later[0] == {"value": 3}
 
 
 def test_only_one_batch_executes_at_a_time():
@@ -255,3 +282,89 @@ def test_requests_that_expire_while_waiting_do_not_take_batch_slots():
     assert all(isinstance(r, QueueTimeout) for r in res[1:3])
     assert [r[0]["value"] for r in res[3:]] == [3, 4, 5]
     assert m.batch_sizes == [1, 3]  # not [1, 2, 1]: expired items 1, 2 must not hold slots in the batch
+
+
+def test_two_workers_run_two_batches_at_once():
+    m = EchoModel(delay=0.2)
+
+    async def main():
+        b = Batcher(m, 2, 0, workers=2)
+        b.start()
+        out = await asyncio.gather(*(b.submit(i) for i in range(8)))
+        await b.stop()
+        return out
+
+    out = run(main())
+    assert [r for r, _, _ in out] == [{"value": i} for i in range(8)]
+    assert m.max_running == 2  # overlapped, and never more than `workers`
+    assert max(m.batch_sizes) <= 2
+
+
+def test_stop_finishes_every_executing_batch():
+    m = EchoModel()
+    m.gate = threading.Event()  # both batches stay executing until the test releases them: no timing race
+
+    async def main():
+        b = Batcher(m, 1, 0, workers=2)
+        b.start()
+        running = [asyncio.create_task(b.submit(i)) for i in (1, 2)]
+        for _ in range(500):
+            if m.running == 2:
+                break
+            await asyncio.sleep(0.01)
+        queued = asyncio.create_task(b.submit(3))
+        await asyncio.sleep(0.02)
+        stopping = asyncio.create_task(b.stop())
+        await asyncio.sleep(0.05)
+        waited = not stopping.done()  # stop must wait for both executing batches
+        m.gate.set()
+        await asyncio.wait_for(stopping, 5)
+        return waited, await asyncio.wait_for(asyncio.gather(*running, queued, return_exceptions=True), 5)
+
+    try:
+        waited, res = run(main())
+    finally:
+        m.gate.set()
+    assert waited
+    assert [r[0] for r in res[:2]] == [{"value": 1}, {"value": 2}]
+    assert isinstance(res[2], BatcherStopped)
+    assert m.max_running == 2
+
+
+def test_swap_with_two_batches_executing():
+    old, new = EchoModel(delay=0.2), EchoModel()
+
+    async def main():
+        b = Batcher(old, 1, 0, workers=2)
+        b.start()
+        running = [asyncio.create_task(b.submit(i)) for i in (1, 2)]
+        await asyncio.sleep(0.05)  # both batches hold `old`
+        b.model = new
+        later = await b.submit(3)
+        first = await asyncio.gather(*running)
+        await b.stop()
+        return [m for _, _, m in first], later[2]
+
+    served_first, served_later = run(main())
+    assert served_first == [old, old] and served_later is new
+    assert old.batch_sizes == [1, 1] and new.batch_sizes == [1]
+
+
+def test_old_model_freed_after_its_batches_finish():
+    old = EchoModel(delay=0.1)
+    ref = weakref.ref(old)
+
+    async def main(b):
+        b.start()
+        running = [asyncio.create_task(b.submit(i)) for i in (1, 2)]
+        await asyncio.sleep(0.03)
+        b.model = EchoModel()
+        await asyncio.gather(*running)  # results (which hold `old`) are dropped here
+        await b.submit(3)
+        await b.stop()
+
+    b = Batcher(old, 1, 0, workers=2)
+    del old
+    run(main(b))
+    gc.collect()
+    assert ref() is None

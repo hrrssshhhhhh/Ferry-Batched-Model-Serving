@@ -22,17 +22,17 @@ Ferry is a model-serving server you build from scratch in Python: it takes reque
 
 ### Definition of done
 
-- [ ] One command (`docker compose up`) starts the server, Redis, Prometheus and Grafana
-- [ ] Dynamic batcher written by you, with max batch size and max wait time settings
-- [ ] Backpressure: server returns 429 when the queue is full and never crashes under 2× overload
-- [ ] Model versions swap live with zero failed requests
-- [ ] Five experiments run, each with a plot and a result line in the README
-- [ ] Live demo on a cloud machine and CI tests passing on GitHub
-- [ ] Demo page on Vercel: a stranger can run a prediction and the 100-user burst from their phone
+- [x] One command (`docker compose up`) starts the server, Redis, Prometheus and Grafana
+- [x] Dynamic batcher written by you, with max batch size and max wait time settings
+- [x] Backpressure: server returns 429 when the queue is full and never crashes under 2× overload (Experiment 4: 12 runs at 2x, 0 crashes, 0 connection errors, no 5xx other than 504; ResNet-50 at the default queue of 64 got 12-16% 504s, which `FERRY_MAX_QUEUE_SIZE_RESNET50=24` turned into 429s in Phase 3)
+- [x] Model versions swap live with zero failed requests
+- [x] Five experiments run, each with a plot and a result line in the README
+- [x] Live demo on a cloud machine and CI tests passing on GitHub (deviation: the demo runs from the laptop through a Cloudflare quick tunnel, not a cloud machine; see Phase 6)
+- ~~Demo page on Vercel: a stranger can run a prediction and the 100-user burst from their phone~~ Dropped (Dec 20, 2026): see Phase 6b
 
 ## Tech stack
 
-The server, scripts and tests are Python 3.12; the rest is YAML config files, a few Bash commands, and a small React (Vite) page for the live demo in Phase 6b. Every tool is free and runs on a laptop CPU.
+The server, scripts and tests are Python 3.12; the rest is YAML config files, a few Bash commands, and a small React (Vite) page for the live demo in Phase 6b (dropped Dec 20, 2026). Every tool is free and runs on a laptop CPU.
 
 | Layer | Tool | What it does in Ferry | Phase |
 |---|---|---|---|
@@ -47,7 +47,7 @@ The server, scripts and tests are Python 3.12; the rest is YAML config files, a 
 | Dashboard | Prometheus + Grafana | Collects metrics every few seconds and draws live charts | 5 |
 | Packaging | Docker + Docker Compose | One command starts every service | 5 |
 | Testing / CI | pytest + GitHub Actions | Tests run on every push | 1 onward |
-| Cloud | AWS EC2 (Free Tier credits) | Public live demo | 6 |
+| Cloud | Cloudflare quick tunnel from the laptop (free) | Public live demo | 6 |
 | Demo page | React (Vite) on Vercel | Shows batching to non-technical visitors | 6b |
 
 **Why build the batcher yourself instead of using Triton or Ray Serve:** those tools already do dynamic batching, so writing your own shows you understand how it works. Mention them in the README as the production tools you modelled the design on.
@@ -56,7 +56,7 @@ The server, scripts and tests are Python 3.12; the rest is YAML config files, a 
 
 Every request goes through one path: gateway, queue, batcher, model, and back to the caller. Redis, monitoring and the model registry sit beside that path.
 
-![Ferry architecture · request path top to bottom](architecture.png)
+Architecture diagram: see the README, section [Architecture](../README.md#architecture) (Mermaid, kept up to date there).
 
 The batcher is the only box with real design trade-offs, so it gets the most code, tests and experiments.
 
@@ -80,7 +80,7 @@ Ferry-Batched-Model-Serving/
 ├─ tests/                # pytest unit and integration tests
 ├─ results/              # CSVs and plots from experiments
 ├─ deploy/               # prometheus.yml, grafana dashboard JSON
-├─ web/                  # Vite demo page (Phase 6b)
+├─ web/                  # Vite demo page (Phase 6b, dropped)
 ├─ Dockerfile
 ├─ docker-compose.yml
 ├─ .github/workflows/ci.yml
@@ -168,16 +168,20 @@ Met: speed and accuracy tables in `results/README.md`, "Phase 4: PyTorch vs ONNX
 
 ### Phase 6 — Experiments, deploy, write-up (weeks 7–8)
 
-- [ ] Run the five experiments in the Experiments section with fixed settings; save CSVs and plots in `results/`
-- [ ] Deploy to one AWS EC2 instance with Docker Compose; set a budget alert first. See Deployment steps for instance size and HTTPS
-- [ ] All benchmark numbers come from the laptop, not EC2: t3 instances slow down once their CPU credits run out, so cloud numbers are not reproducible. The cloud run is a smoke test only
-- [ ] README: architecture diagram, results table, plots, how to run, design decisions, limitations
-- [ ] Record a 2-minute demo video or GIF of the dashboard under load
-- [ ] Write the final resume bullets with your real numbers
+- [x] Run the five experiments in the Experiments section with fixed settings; save CSVs and plots in `results/`
+- [x] Public demo from the laptop through a Cloudflare quick tunnel (no cloud, no cost); see docs/DEPLOY.md
+- [x] All benchmark numbers come from the laptop, not the public demo: the tunnel adds network noise. The tunnel run is a smoke test only
+- [x] README: architecture diagram, results table, plots, how to run, design decisions, limitations
+- [x] Record a 2-minute demo video or GIF of the dashboard under load (`docs/demo.gif`: 30-user run with live ResNet-50 swaps torch -> onnx-int8 -> torch, 0 failures)
+- [x] Write the final resume bullets with your real numbers (`docs/RESUME.md`)
 
 **Done when:** a stranger can clone the repo, run one command and reproduce your main result.
 
-### Phase 6b — Live demo page (2–3 days, end of week 8)
+**Status (Dec 20, 2026):** All five experiments done: 3 repeats per point, 216 runs overnight with 0 errors and 0 retries (Experiment 4 re-run twice since, below), CSVs and plots in `results/`, write-up in `results/README.md` ("Phase 6"). Headline: batching raised DistilBERT peak throughput from 125.3 to 148.0 req/s (1 worker) and 197.9 (5 batch workers); ResNet-50 gained nothing (unbatched 36.4 vs batched 28.9 req/s peak); static INT8 cut ResNet-50 p95 by 82%. Experiment 4 took three runs: the first (overnight, 56e79c1) measured a Locust artifact, one burst per second; the second (15:59, ae10717) had only the first request of each user spread out; the final run (17:32, 826f26b, 12 runs) has arrivals checked with client send times. Earlier runs are kept in `results/exp4_burst_artifact/` and `results/exp4_partial_fix/`, the diagnostic scripts in `scripts/diagnostics/`; the Phase 3 overload CSVs carry the burst artifact. Final result at 2x load with limits on: 0 crashes and 0 connection errors in 12 runs, p99 0.88-0.99 s (DistilBERT) and 2.3 s (ResNet-50) vs 11-12 s and about 11 s with limits off, served rate not lower (DistilBERT 118.93 vs 114.45 req/s); ResNet-50 at queue 64 got 12-16% 504s. Tunnel smoke test done (`results/tunnel_smoke.csv`, docs/DEPLOY.md). Demo GIF done (`docs/demo.gif`). Final review done; PR next.
+
+### Phase 6b — Live demo page (2–3 days, end of week 8): DROPPED
+
+**Ruling (Dec 20, 2026):** dropped. The project is for MS CS applications; admissions readers spend minutes per file and rarely open a live demo, and with no paid cloud the API is up only while the laptop runs the tunnel, under a URL that changes per start, so most visitors would see the offline view. `docs/demo.gif` shows the running system, and `docs/DEPLOY.md` keeps the tunnel setup for anyone who runs it. The time goes to a short tech report instead (to be planned after the Phase 6 PR). The original items stay below for the record.
 
 A small web page that a recruiter or professor can open and understand in 10 seconds, without reading the API docs or Grafana.
 
@@ -186,8 +190,8 @@ A small web page that a recruiter or professor can open and understand in 10 sec
 - [ ] "Simulate 100 users" button: calls a server-side `POST /demo/burst` endpoint that generates the 100 concurrent requests inside the server and streams back live throughput and p95 latency. Don't fire 100 requests from the browser: it sends only about 6 at a time to one host over HTTP/1.1, and the per-IP rate limit would block it anyway. Rate-limit `/demo/burst` itself (for example one burst per IP per minute)
 - [ ] A link to the Grafana dashboard and the GitHub repo
 - [ ] Add a `/demo/stats` endpoint and return batch info in API responses; allow the Vercel domain in CORS
-- [ ] Rate limit the demo endpoints so the burst button cannot overload the server or the AWS bill
-- [ ] Host the page on Vercel (free); it calls the API on the AWS instance over HTTPS
+- [ ] Rate limit the demo endpoints so the burst button cannot overload the server
+- [ ] Host the page on Vercel (free); it calls the API through the tunnel URL over HTTPS
 - [ ] When the instance is off, the page shows a "demo offline" notice and plays the recorded GIF instead
 
 **Done when:** a friend opens the Vercel link on their phone, runs a prediction and the 100-user burst, and can tell you what batching did.
@@ -198,12 +202,14 @@ Each item names the phase where it should be settled. Details and numbers are in
 
 - [x] **Phase 5:** Run the server as a single uvicorn worker: live-swap state lives in one process, so with several workers an activate call reaches only one of them. Pass `FERRY_ADMIN_TOKEN` when the container starts, never in the Dockerfile or image
 - [x] **Phase 5:** Label metrics by the version that served each request (the `version` field), not by `/health`'s `backend`, which only shows the startup backend
-- [ ] **Before the Phase 6 benchmarks:** Find out what uses 2.3–4.1 cores during every run (mostly `WmiPrvSE`, CIMWin32 provider, about 1.9 cores, busy only under load). Test: plain CPU load with no server and watch `WmiPrvSE`; if it rises, a monitoring app (Dell/Alienware) is reacting to load, so quit it for benchmark runs
-- [ ] **Phase 6, Experiments 1–3:** Batching loses to the naive server (1 thread per request, many in parallel) in 5 of 6 cases at 50 users; only PyTorch DistilBERT gains (1.21x). Untested hypotheses: one call over 10 threads scales worse than 10 one-thread calls; DistilBERT batches pad to the longest sentence. Try several smaller batches in parallel (for example 2–3 batch workers with 3–5 threads each)
-- [ ] **Phase 6, Experiment 1:** Re-record the naive baselines (`baseline_threads1.csv`, `baseline.csv`): they were measured with thread spin-waiting on
-- [ ] **Before making DistilBERT INT8 a default:** Dynamic INT8 gives a different answer for 17 of 872 sentences depending on their batch-mates, and the cache keeps whichever answer came first. Options: serve fp32, try static INT8, or accept and document it
-- [ ] **Phase 6 (optional):** ResNet INT8 accuracy was calibrated and tested on the same 10 Imagenette classes; check on ImageNet-V2 for a general claim
-- [ ] **Later (low priority):** Review nits from chunk B: a swap call cancelled mid-load releases the 409 guard while the load continues; the old model is freed on the event-loop thread (millisecond blip)
+- [x] **Before the Phase 6 benchmarks:** Background load is not caused by a plain CPU load or by the harness's psutil snapshots: it is just as high with the machine idle (1.1-2.3 cores, `scripts/probe_background.py`, two runs). `WmiPrvSE` is bursty (0.3-1.4 cores) and is queried by Dell agents and Windows' own services (the single client behind each burst, and WmiPrvSE under a real server plus Locust, were not tested); see `results/README.md` ("Background CPU before Phase 6"). Quit Dell apps and other windows for benchmark runs; keep `other_cpu_cores` recorded
+- [x] **Phase 6, Experiments 1–3:** Batching loses to the naive server (1 thread per request, many in parallel) in 5 of 6 cases at 50 users; only PyTorch DistilBERT gains (1.21x). Untested hypotheses: one call over 10 threads scales worse than 10 one-thread calls; DistilBERT batches pad to the longest sentence. Try several smaller batches in parallel (for example 2–3 batch workers with 3–5 threads each)
+  - Answered (Dec 20, Experiment 1, `FERRY_BATCH_WORKERS`): for DistilBERT, 5 workers x 2 threads gave 197.9 req/s at 50 users, 1.34x one worker on 10 threads and 1.62x naive, so one call over 10 threads does scale worse. For ResNet-50, 2 workers gave 31.1 vs 28.9 (one worker) and 30.2 (naive): the gap closes and multi-2 roughly matches naive (1.03x at 50 users), but naive's 36.4 peak at 10 users stays the best. Padding was not tested.
+- [x] **Phase 6, Experiment 1:** Re-record the naive baselines (`baseline_threads1.csv`, `baseline.csv`): they were measured with thread spin-waiting on. Done as Experiment 1's naive mode (spinning off, 3 repeats, `exp1_batching.csv`): 30.2 (ResNet-50) and 122.1 (DistilBERT) req/s at 50 users; the old files are kept as recorded
+- [x] **Before making DistilBERT INT8 a default:** Decided Dec 20, 2026: not a default; documented in README Limitations (use `onnx` fp32 where answers must not depend on load). Dynamic INT8 gives a different answer for 17 of 872 sentences depending on their batch-mates, and the cache keeps whichever answer came first. Options: serve fp32, try static INT8, or accept and document it
+- [ ] **Phase 6 (optional, skipped by ruling):** ResNet INT8 accuracy was calibrated and tested on the same 10 Imagenette classes; check on ImageNet-V2 for a general claim
+- [x] **Phase 6, Experiment 4:** Why limits on shed DistilBERT load below capacity (run 2: 81.0-82.6 req/s served at 150 req/s with 45-46% 429). Answered (Dec 20): the load generator. Locust's `constant_throughput` paces from `_cp_last_run`, set at user creation, so 3c602af's random start delay only spread each user's first request and users fell back into one burst per second. Client send times showed it (variance/mean per 100 ms about 100). Fixed in 826f26b: variance/mean 1.0, 133 req/s served at 150 req/s, and in the final Experiment 4 limits on served as much as limits off. Details: `results/README.md`, "How Experiment 4 was fixed"
+- [x] **Later (low priority):** Dec 20, 2026: the 409 guard now lasts as long as the loading thread (test `test_cancelled_swap_keeps_the_guard_until_the_load_ends`); freeing the old model on the event loop is documented in README Limitations. Review nits from chunk B: a swap call cancelled mid-load releases the 409 guard while the load continues; the old model is freed on the event-loop thread (millisecond blip)
 
 ## Experiments and metrics
 
@@ -231,26 +237,17 @@ Five experiments turn the project from "I built a server" into "I measured what 
 
 The whole project can cost close to zero: all development and experiments run on your laptop, and only the live demo uses the cloud.
 
-**How the AWS Free Tier works now.** Since 15 July 2025, new AWS accounts get USD 100 in credits at sign-up and can earn up to USD 100 more by completing starter activities such as launching an EC2 instance or setting a budget (AWS docs). A Free plan account ends after 6 months or when the credits run out, whichever comes first (AWS Free Tier terms). Older tutorials that promise "12 months of free EC2" describe the old program.
-
-### Deployment steps (Phase 6)
-
-1. Create the AWS account, turn on MFA for the root user, and create an AWS Budgets alert at USD 5 before launching anything.
-2. Launch one Linux EC2 instance with at least 4 GB RAM (t3.medium, or t3.large if memory is tight; check the hourly price in the console first). A t3.micro (1 GB) cannot hold PyTorch, two models, Redis, Prometheus and Grafana. Keep the default "standard" CPU credit mode: "unlimited" bills extra for sustained load.
-3. Install Docker, clone the repo, create `.env` (admin token, Grafana password), run `docker compose up -d`.
-4. Set up HTTPS, because a page served over HTTPS from Vercel cannot call a plain-HTTP API (the browser blocks it). Add a Caddy reverse-proxy service to Compose under a `prod` profile (so local `docker compose up` still starts only the four core services; on EC2 run `docker compose --profile prod up -d`) with a free domain (DuckDNS); Caddy gets the Let's Encrypt certificate automatically. A Cloudflare Tunnel is the alternative and needs no open ports.
-5. Open only ports 80/443 (for Caddy) and SSH from your own IP in the security group. Never expose Redis or the raw API port; Grafana goes behind Caddy with a password. Caddy must forward only `/predict/*` and `/health` (plus `/demo/*` later), never `/metrics` or `/admin/*`: `/metrics` has no auth.
-6. Run a short Locust test from your laptop against the public address and save the result.
-7. Stop or terminate the instance when you are not demoing; release any Elastic IP, because an unused one is billed.
+Decision (Phase 6): no AWS. The public demo runs from the laptop through a Cloudflare quick tunnel: no card, no cost, and the benchmark numbers come from the laptop anyway. Steps, smoke tests and limits are in [docs/DEPLOY.md](DEPLOY.md).
 
 ### Safety rules
 
-- Never commit AWS keys, `.env` files or Grafana passwords to GitHub; add them to `.gitignore` from day one.
-- Put rate limiting on the public endpoint so strangers cannot run up your bill.
+- Never commit `.env` files, the admin token or Grafana passwords; `.env` is in `.gitignore`.
+- Per-IP rate limiting on `/predict` (`FERRY_RATE_LIMIT_PER_MIN`) is on for every public run.
 - `/admin/*` routes require a secret token; without it anyone could swap your models.
-- Redis is never reachable from the internet (no `ports:` in Compose, nothing in the security group). An open Redis is one of the most common ways servers get taken over.
-- Change Grafana's default `admin/admin` password; share the dashboard publicly only as a snapshot or with anonymous read-only viewer access.
-- Keep a short "How to run locally" section in the README, so reviewers can test it even when the cloud demo is off.
+- Only `/health` and `/predict/*` (plus `/demo/*` later) go through the tunnel, via the path filter. `/metrics` has no auth and `/admin/*`, `/docs` must stay unreachable.
+- Redis is never reachable from outside (no `ports:` in Compose). Prometheus and the API port bind to `127.0.0.1`.
+- Change Grafana's default `admin/admin` password; Grafana is never put behind the tunnel.
+- Keep a short "How to run locally" section in the README, so reviewers can test it even when the demo is off.
 
 ## Resume, README and interviews
 
@@ -258,7 +255,7 @@ Add Ferry to the resume only after Phase 6, with real numbers in place of the br
 
 ### Resume entry (replaces LeaseGen)
 
-**Ferry: High-Throughput ML Inference Server** | Python, FastAPI, asyncio, ONNX Runtime, Redis, Docker, Prometheus, AWS | GitHub | Live
+**Ferry: High-Throughput ML Inference Server** | Python, FastAPI, asyncio, ONNX Runtime, Redis, Docker, Prometheus, Cloudflare Tunnel | GitHub | Live
 
 - Built a model-serving system from scratch with a dynamic batcher, bounded request queue and backpressure; raised throughput from [X] to [Y] req/s at p95 latency under [Z] ms
 - Kept the server stable at 2× overload (0 crashes vs [N] failures without backpressure) and swapped model versions live with zero failed requests
@@ -266,13 +263,13 @@ Add Ferry to the resume only after Phase 6, with real numbers in place of the br
 
 ### README checklist
 
-- [ ] One-line summary and a GIF of the dashboard under load at the top
-- [ ] Architecture diagram
-- [ ] Results table and the five plots, each with one sentence of interpretation
-- [ ] `docker compose up` quick start that works on a clean machine
-- [ ] Design decisions: why asyncio, why size-or-timeout batching, why 429 instead of an unbounded queue
-- [ ] Limitations and what you would build next (GPU support, multiple workers sharing a Redis queue, autoscaling)
-- [ ] Credits: Triton and Ray Serve as the production systems the design follows
+- [x] One-line summary and a GIF of the dashboard under load at the top
+- [x] Architecture diagram (Mermaid in the README; shows the tunnel, path filter and rate limit)
+- [x] Results table and the five plots, each with one sentence of interpretation
+- [x] `docker compose up` quick start that works on a clean machine
+- [x] Design decisions: why asyncio, why size-or-timeout batching, why 429 instead of an unbounded queue
+- [x] Limitations and what you would build next (GPU support, multiple workers sharing a Redis queue, autoscaling)
+- [x] Credits: Triton and Ray Serve as the production systems the design follows
 
 ### Interview talking points
 
