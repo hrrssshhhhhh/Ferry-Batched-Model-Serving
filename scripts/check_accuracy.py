@@ -11,11 +11,16 @@ sentence's answer can depend on its batch-mates and their padding. One row per (
   answer depending on batch-mates; 0 on batch 1 rows).
 Writes results/accuracy.csv.
 
-Needs data/ from scripts.fetch_eval_data and models/ from scripts.export_onnx.
-Usage: uv run python -m scripts.check_accuracy
+With --imagenetv2: ResNet-50 only, on ImageNet-V2 matched-frequency (10,000 images, all 1,000 classes; the INT8
+calibration images come from Imagenette train, so none overlap), batch 8 only (Phase 4 found 0 batch-1 vs batch-8
+label changes for ResNet-50 on every backend), plus top-5. Writes results/accuracy_imagenetv2.csv.
+
+Needs data/ from scripts.fetch_eval_data (--imagenetv2 for the second mode) and models/ from scripts.export_onnx.
+Usage: uv run python -m scripts.check_accuracy [--imagenetv2]
 """
 import csv
 import json
+import sys
 from pathlib import Path
 
 import torch
@@ -36,6 +41,10 @@ BACKENDS = {"resnet50": {"torch": ResNet50, "onnx-fp32": lambda: ResNet50Onnx("o
 
 
 def samples(model: str):
+    if model == "imagenetv2":  # folder name = ImageNet-1k class index
+        files = sorted((DATA / "imagenetv2").glob("*/*.jpeg"))
+        assert len(files) == 10000, f"{len(files)} images: run scripts.fetch_eval_data --imagenetv2"
+        return [f.read_bytes() for f in files], [int(f.parent.name) for f in files]
     if model == "resnet50":
         files = sorted((DATA / "imagenette" / "val").rglob("*.JPEG"))
         assert len(files) == 3925, f"{len(files)} images: run scripts.fetch_eval_data"
@@ -50,6 +59,30 @@ def logits(m, raws, batch: int) -> torch.Tensor:
     for i in range(0, len(raws), batch):
         out.append(m.predict([m.preprocess(r) for r in raws[i:i + batch]]))
     return torch.cat(out)
+
+
+def main_imagenetv2():
+    raws, labels = samples("imagenetv2")
+    labels = torch.tensor(labels)
+    rows, ref = [], None
+    for backend, make in BACKENDS["resnet50"].items():
+        m = make()
+        m.load()
+        out = logits(m, raws, 8).float()
+        pred = out.argmax(dim=1)
+        ref = out if ref is None else ref  # torch runs first
+        top5 = out.topk(5, dim=1).indices
+        rows.append({"model": "resnet50", "dataset": "imagenetv2-matched-frequency", "backend": backend, "batch": 8,
+                     "n": len(labels), "top1_acc": round((pred == labels).float().mean().item(), 4),
+                     "top5_acc": round((top5 == labels[:, None]).any(dim=1).float().mean().item(), 4),
+                     "agree_with_torch": round((pred == ref.argmax(dim=1)).float().mean().item(), 4),
+                     "n_disagree": int((pred != ref.argmax(dim=1)).sum()),
+                     "max_abs_logit_diff": round((out - ref).abs().max().item(), 4)})
+        print(rows[-1], flush=True)
+    with open(ROOT / "results" / "accuracy_imagenetv2.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
 
 
 def main():
@@ -82,4 +115,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main_imagenetv2() if "--imagenetv2" in sys.argv else main()
