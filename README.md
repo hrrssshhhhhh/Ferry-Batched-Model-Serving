@@ -4,7 +4,9 @@ A model-serving server built from scratch in Python. It takes requests from many
 
 Status (Dec 20, 2026): Phases 0-5 done; Phase 6 experiments 1, 2, 3 and 5 done (3 repeats each), Experiment 4 (backpressure) waiting for a re-run after a load-generator fix. Full numbers: [results/README.md](results/README.md). Plan: [docs/PLAN.md](docs/PLAN.md). Study notes: [docs/LEARNING.md](docs/LEARNING.md).
 
-<!-- Demo GIF of the Grafana dashboard under load goes here (Phase 6 Task 7). -->
+![Grafana dashboard under load with a live model swap](docs/demo.gif)
+
+*Grafana, requests/s by served version, during a 30-user Locust run (DistilBERT + ResNet-50). ResNet-50 is swapped live torch -> onnx-int8 -> torch: blue is onnx-int8 taking over, yellow is torch. 15,161 requests, 0 failures.*
 
 ## Architecture
 

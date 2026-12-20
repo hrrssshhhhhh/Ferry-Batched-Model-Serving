@@ -172,12 +172,12 @@ Met: speed and accuracy tables in `results/README.md`, "Phase 4: PyTorch vs ONNX
 - [x] Public demo from the laptop through a Cloudflare quick tunnel (no cloud, no cost); see docs/DEPLOY.md
 - [x] All benchmark numbers come from the laptop, not the public demo: the tunnel adds network noise. The tunnel run is a smoke test only
 - [ ] README: architecture diagram, results table, plots, how to run, design decisions, limitations (written; Experiment 4 row pending)
-- [ ] Record a 2-minute demo video or GIF of the dashboard under load
+- [x] Record a 2-minute demo video or GIF of the dashboard under load (`docs/demo.gif`: 30-user run with live ResNet-50 swaps torch -> onnx-int8 -> torch, 0 failures)
 - [ ] Write the final resume bullets with your real numbers (`docs/RESUME.md`; the overload bullet waits for Experiment 4)
 
 **Done when:** a stranger can clone the repo, run one command and reproduce your main result.
 
-**Status (Dec 20, 2026):** Experiments 1, 2, 3 and 5 done: 3 repeats per point, 216 runs overnight with 0 errors and 0 retries, CSVs and plots in `results/`, write-up in `results/README.md` ("Phase 6"). Headline: batching raised DistilBERT peak throughput from 125.3 to 148.0 req/s (1 worker) and 197.9 (5 batch workers); ResNet-50 gained nothing (unbatched 36.4 vs batched 28.9 req/s peak); static INT8 cut ResNet-50 p95 by 82%. Experiment 4 is pending a re-run: its first run measured a Locust artifact (the open-loop load arrived as one burst per second), fixed in 3c602af; the Phase 3 overload CSVs carry the same artifact. Tunnel smoke test done (`results/tunnel_smoke.csv`, docs/DEPLOY.md). Still open: Experiment 4 re-run, demo GIF, final resume bullet for overload.
+**Status (Dec 20, 2026):** Experiments 1, 2, 3 and 5 done: 3 repeats per point, 216 runs overnight with 0 errors and 0 retries, CSVs and plots in `results/`, write-up in `results/README.md` ("Phase 6"). Headline: batching raised DistilBERT peak throughput from 125.3 to 148.0 req/s (1 worker) and 197.9 (5 batch workers); ResNet-50 gained nothing (unbatched 36.4 vs batched 28.9 req/s peak); static INT8 cut ResNet-50 p95 by 82%. Experiment 4 is pending a re-run: its first run measured a Locust artifact (the open-loop load arrived as one burst per second), fixed in 3c602af; the Phase 3 overload CSVs carry the same artifact. Tunnel smoke test done (`results/tunnel_smoke.csv`, docs/DEPLOY.md). Demo GIF done (`docs/demo.gif`). Still open: Experiment 4 re-run, final resume bullet for overload.
 
 ### Phase 6b — Live demo page (2–3 days, end of week 8)
 
