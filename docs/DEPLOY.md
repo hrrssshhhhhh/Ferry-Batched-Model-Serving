@@ -53,7 +53,8 @@ Every tunnelled request reaches the api from the `filter` container, with Cloudf
 - The URL changes each time the tunnel starts.
 - Online only while the laptop (and Docker) is running.
 - Quick tunnels are meant for testing and demos: no uptime guarantee.
-- The rate limit is in memory, one window per minute, one worker.
+- The rate limit is in memory, one window per minute, one worker. A fixed window lets a client send up to 2x the limit across a minute boundary (end of one minute, start of the next), and a burst that straddles the boundary may see no 429 at all, so the smoke-test loop above can come back all 200: run it again.
+- After the `filter` container is recreated it can get a new address, which the api re-resolves at most every 30 s; until then every tunnelled visitor is keyed by the filter's address and shares one bucket.
 
 ## Optional upgrades
 
