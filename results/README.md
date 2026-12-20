@@ -189,6 +189,24 @@ uv run python -m scripts.run_swap --control
 uv run python -m scripts.run_swap
 ```
 
+### ResNet-50 INT8 on all 1,000 classes (`accuracy_imagenetv2.csv`, Dec 20, 2026)
+
+The Imagenette check above used 10 classes, the same 10 the INT8 calibration images came from. To test the claim more widely, the same three ResNet-50 versions ran on ImageNet-V2 matched-frequency: 10,000 images, 10 from each of the 1,000 ImageNet classes, none used for calibration (calibration was not redone). Batch 8 only: Phase 4 found no batch-1 vs batch-8 label changes for ResNet-50 on any backend.
+
+| backend | top-1 | top-5 | agree with PyTorch (top-1) | max logit diff |
+|---|---|---|---|---|
+| torch (fp32) | 69.89% | 88.86% | - | - |
+| onnx-fp32 | 69.89% | 88.86% | 100% (0 differ) | 0.0001 |
+| onnx-int8 (static) | 69.53% | 88.78% | 92.82% (718 differ) | 4.57 |
+
+What this shows, and no more:
+- Static INT8 calibrated on 100 images from 10 classes costs 0.36 top-1 points (36 fewer correct of 10,000) and 0.08 top-5 points across all 1,000 classes. So "no measurable loss" holds on Imagenette's 10 classes; on the full class range the honest claim is "under 0.4 points". One run, one model; no significance test (per-image answers were not saved).
+- INT8 changes the top-1 answer for 7.2% of images, mostly to another wrong answer or between close classes: the net accuracy change is far smaller than the number of changed answers.
+- ONNX fp32 matches PyTorch exactly in top-1, as on Imagenette.
+- The torch number (69.89%) is in line with ImageNet-V2 being harder than the original validation set for models trained on ImageNet; the 80.9% torchvision reports for these weights is on the original set, which is gated and was not used.
+
+Run: `uv run python -m scripts.fetch_eval_data --imagenetv2` (1.26 GB download, an uncompressed tar despite its `.gz` name), then `uv run python -m scripts.check_accuracy --imagenetv2`.
+
 ## Background CPU before Phase 6
 
 `scripts/probe_background.py`: no server; 30 s idle, then 10 busy-loop processes pinned to cores 0-9 for 60 s three ways (start/end snapshots only, as `run_onnx.py` does; plus a `psutil.process_iter()` sweep every 2 s; snapshots only again), CPU of all other processes in cores. Two runs, laptop on AC, Docker Desktop with no containers, Chrome and VS Code open.
@@ -371,7 +389,7 @@ What this shows, and no more:
 - In a closed loop with a fixed 50 users, latency is about users / throughput (Little's law), so these latency cuts are the throughput gains seen from the user's side, not the time of one forward pass.
 - The ONNX and INT8 numbers repeat Phase 4 within 0-6% (ResNet onnx 54.28 vs 51.0, int8 146.44 vs 141.7; DistilBERT onnx 152.07 vs 152.8, int8 272.66 vs 272.3).
 - The PyTorch rows are lower than the same settings elsewhere that night (DistilBERT 129.28 here vs 145-149 in exp1-3; ResNet 26.23 vs 28-29.7), so the "vs torch" ratios here are probably on the high side. Against exp3's identical wait-5 point (29.19 and 149.18 req/s), ResNet-50 INT8 is 5.02x and DistilBERT INT8 1.83x. Every exp5 run had 1.99-3.35 background cores; the 2 noisy rows are both ResNet torch (3.03 and 3.35).
-- Accuracy caveats from Phase 4 still apply: ResNet INT8 was calibrated and tested on the same 10 Imagenette classes, and dynamic INT8 changes 17 of 872 DistilBERT labels between batch 1 and batch 8.
+- Accuracy caveats: ResNet INT8 was calibrated on 10 Imagenette classes; on ImageNet-V2 (all 1,000 classes) it loses 0.36 top-1 points (see "ResNet-50 INT8 on all 1,000 classes" in the Phase 4 section). Dynamic INT8 changes 17 of 872 DistilBERT labels between batch 1 and batch 8.
 
 ### How the Phase 2 and Phase 4 conclusions changed
 

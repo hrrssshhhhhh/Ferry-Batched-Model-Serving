@@ -1,0 +1,4 @@
+model,dataset,backend,batch,n,top1_acc,top5_acc,agree_with_torch,n_disagree,max_abs_logit_diff
+resnet50,imagenetv2-matched-frequency,torch,8,10000,0.6989,0.8886,1.0,0,0.0
+resnet50,imagenetv2-matched-frequency,onnx-fp32,8,10000,0.6989,0.8886,1.0,0,0.0001
+resnet50,imagenetv2-matched-frequency,onnx-int8,8,10000,0.6953,0.8878,0.9282,718,4.5736

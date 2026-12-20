@@ -8,7 +8,7 @@ Status (Dec 20, 2026): complete. Phases 0-6 are merged; five experiments with 3 
 
 At a glance (one laptop CPU, medians of 3 runs):
 - Batching with parallel batch workers raised DistilBERT peak throughput from 125 to 197 req/s; for ResNet-50, batching did not beat unbatched requests (28.9 vs 36.4 req/s).
-- Static INT8 cut ResNet-50 p95 latency 82% with no measurable top-1 loss on Imagenette.
+- Static INT8 cut ResNet-50 p95 latency 82% for 0.36 top-1 points on ImageNet-V2 (10,000 images, all 1,000 classes: 69.53% vs 69.89%).
 - At 2x overload, bounded queues kept DistilBERT p99 under 1 s (vs 11-12 s unbounded) at no throughput loss, in 12 of 12 runs without a crash. Getting a fair overload test took fixing two bugs in how the load generator paced requests.
 
 ![Grafana dashboard under load with a live model swap](docs/demo.gif)
@@ -53,7 +53,7 @@ Laptop CPU (Intel i5-13450HX, server on 10 logical cores, Locust on 2 others, on
 | 2 | Which batch size is best? | Batch 1 is clearly worst (27% / 42% below the best). Batch 4-8 best for ResNet-50 (28.4 / 28.1 req/s, p95 under 2,000 ms), 8-32 for DistilBERT (144-148 req/s, p95 at most 450 ms); differences above 4 are within run-to-run spread. |
 | 3 | What does waiting cost? | Nothing measurable at 50 users: waiting 10 ms changed p95 by 0 ms and throughput by +0.3% / -0.2%, because batches fill before any wait timer runs out. |
 | 4 | Does backpressure keep it alive? | Yes: at 2x load with limits on, 0 crashes, 0 5xx other than 504 and 0 connection errors in 12 runs; p99 of served requests 0.88-0.99 s (DistilBERT) and 2.3 s (ResNet-50) vs 11-12 s and 11 s with limits off, with no throughput lost (DistilBERT 118.93 vs 114.45 req/s served). ResNet-50 at the default queue of 64 got 12-16% 504s; the Phase 3 queue of 24 turns those into 429s. |
-| 5 | Are ONNX and INT8 worth it? | Static INT8 cut ResNet-50 p95 by 82% (2,200 -> 390 ms, 5.6x req/s) with no measurable top-1 loss (87.44% vs 87.18%). Dynamic INT8 cut DistilBERT p95 by 55% (490 -> 220 ms, 2.1x req/s) for 0.8-0.9 accuracy points. Ratios are against Experiment 5's own PyTorch runs, about 10% slower than the same settings in Experiments 1-3; against those, INT8 is 5.0x / 1.8x. |
+| 5 | Are ONNX and INT8 worth it? | Static INT8 cut ResNet-50 p95 by 82% (2,200 -> 390 ms, 5.6x req/s) with no measurable top-1 loss on Imagenette (87.44% vs 87.18%) and 0.36 points on ImageNet-V2, all 1,000 classes (69.53% vs 69.89%). Dynamic INT8 cut DistilBERT p95 by 55% (490 -> 220 ms, 2.1x req/s) for 0.8-0.9 accuracy points. Ratios are against Experiment 5's own PyTorch runs, about 10% slower than the same settings in Experiments 1-3; against those, INT8 is 5.0x / 1.8x. |
 
 Also measured: five live model swaps under a 30-user load with 0 failed of 6,737 requests (Phase 4); a Redis cache at 25% repeated inputs gave about 1.2x throughput but no better p50 (Phase 3).
 
@@ -139,7 +139,7 @@ uv run python scripts/plot_results.py
 - The default queue of 64 is too deep for ResNet-50 on this CPU: at 2x load it got 12-16% 504s instead of 429s. `FERRY_MAX_QUEUE_SIZE_RESNET50=24` fixed that in Phase 3 (two runs, bursty load); not re-measured with spread-out arrivals.
 - One Uvicorn worker: swap state, the rate limiter and the queues live in one process. Next: several workers sharing a Redis queue behind a load balancer, autoscaling on queue length.
 - The public demo runs only while the laptop does, and the quick-tunnel URL changes per start.
-- DistilBERT dynamic INT8 makes 17 of 872 answers depend on batch-mates (activation scales are computed per batch), and the cache keeps whichever answer came first. It is therefore not a default: the server starts on PyTorch fp32 unless `FERRY_BACKEND` says otherwise; use `onnx` (fp32) where answers must not depend on load. ResNet INT8 uses static scales (no batch effect) but its accuracy was checked on 10 Imagenette classes only.
+- DistilBERT dynamic INT8 makes 17 of 872 answers depend on batch-mates (activation scales are computed per batch), and the cache keeps whichever answer came first. It is therefore not a default: the server starts on PyTorch fp32 unless `FERRY_BACKEND` says otherwise; use `onnx` (fp32) where answers must not depend on load. ResNet INT8 uses static scales (no batch effect); calibrated on 100 images from 10 Imagenette classes, it loses 0.36 top-1 points on ImageNet-V2 across all 1,000 classes; calibration on images from more classes was not tried.
 - After a live swap the old model is freed when the last batch or request holding it finishes, on whatever thread drops that reference, possibly the event loop (a pause of a few milliseconds per swap; not measured).
 
 ## Credits
@@ -170,6 +170,8 @@ Backend (`FERRY_BACKEND`, default `torch`): `onnx` serves both models with ONNX 
 uv run python -m scripts.fetch_eval_data   # Imagenette val + 100 calibration images, SST-2 validation -> data/
 uv run python -m scripts.export_onnx       # -> models/<name>/onnx-fp32|onnx-int8/model.onnx + manifest.json
 uv run python -m scripts.check_accuracy    # -> results/accuracy.csv (batch 1 and 8)
+# optional, 1.26 GB: ResNet-50 on ImageNet-V2, all 1,000 classes -> results/accuracy_imagenetv2.csv
+uv run python -m scripts.fetch_eval_data --imagenetv2 && uv run python -m scripts.check_accuracy --imagenetv2
 ```
 
 ### Reliability settings
