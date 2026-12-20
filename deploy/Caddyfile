@@ -7,7 +7,6 @@
 
 :8080 {
 	@allowed path /health /predict/*
-	# @demo path /demo/*   (add to the matcher above when the demo endpoints exist)
 	handle @allowed {
 		reverse_proxy api:8000
 	}
