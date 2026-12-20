@@ -138,7 +138,7 @@ The batcher follows the ideas of NVIDIA Triton's dynamic batcher and Ray Serve's
 
 ### Modes and threads
 
-`FERRY_MODE=batched` (default) groups concurrent requests into one model call; `FERRY_MODE=naive` runs one call per request. Batched mode tunes with `FERRY_MAX_BATCH_SIZE` (default 8) and `FERRY_MAX_WAIT_MS` (default 5). Run batched with `FERRY_TORCH_THREADS` = server cores (one inference thread uses them all) and naive with `FERRY_TORCH_THREADS=1`. `FERRY_BATCH_WORKERS=N` (default 1, PyTorch backend only) lets up to N batches per model run at once, each inference thread using `FERRY_TORCH_THREADS // N` threads; `/health` shows it as `batch_workers`.
+`FERRY_MODE=batched` (default) groups concurrent requests into one model call; `FERRY_MODE=naive` runs one call per request. Batched mode tunes with `FERRY_MAX_BATCH_SIZE` (default 8) and `FERRY_MAX_WAIT_MS` (default 5). Run batched with `FERRY_TORCH_THREADS` = server cores (one inference thread uses them all) and naive with `FERRY_TORCH_THREADS=1`. `FERRY_BATCH_WORKERS=N` (default 1, PyTorch backend only) lets up to N batches per model run at once, each inference thread using `FERRY_TORCH_THREADS // N` threads (rounded down, at least 1, so pick N dividing the thread count); `/health` shows it as `batch_workers`.
 
 Set `FERRY_SERIAL=1` (naive mode) to run one model call at a time, and `FERRY_TORCH_THREADS=N` to fix PyTorch's thread count.
 

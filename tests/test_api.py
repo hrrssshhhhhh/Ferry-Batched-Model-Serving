@@ -295,7 +295,15 @@ def test_batch_workers_split_torch_threads(monkeypatch):
 
 @pytest.mark.parametrize("backend", ["onnx", "onnx-int8"])
 def test_onnx_with_several_batch_workers_fails_at_startup(monkeypatch, backend):
+    monkeypatch.setenv("FERRY_MODE", "batched")
     monkeypatch.setenv("FERRY_BACKEND", backend)
     monkeypatch.setenv("FERRY_BATCH_WORKERS", "2")
     with pytest.raises(ValueError, match="FERRY_BATCH_WORKERS"):
         create_app({"dummy": DummyModel()})
+
+
+def test_batch_workers_check_skipped_in_naive_mode(monkeypatch):
+    monkeypatch.setenv("FERRY_MODE", "naive")
+    monkeypatch.setenv("FERRY_BACKEND", "onnx")
+    monkeypatch.setenv("FERRY_BATCH_WORKERS", "2")
+    create_app({"dummy": DummyModel()})  # naive mode never starts batch workers

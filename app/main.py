@@ -94,7 +94,8 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
     batch_workers = int(os.environ.get("FERRY_BATCH_WORKERS", "1"))  # batches that may execute at once, per model
     if batch_workers < 1:
         raise ValueError(f"FERRY_BATCH_WORKERS must be >= 1, got {batch_workers}")
-    if batch_workers > 1 and backend != "torch":  # an ONNX Runtime session has one intra-op pool, not one per thread
+    # an ONNX Runtime session has one intra-op pool, not one per thread; naive mode has no batch workers to check
+    if batch_workers > 1 and backend != "torch" and mode == "batched":
         raise ValueError(f"FERRY_BATCH_WORKERS > 1 needs FERRY_BACKEND=torch, got {backend!r}")
     cache_on = os.environ.get("FERRY_CACHE") == "1"
     redis_url = os.environ.get("FERRY_REDIS_URL", "redis://127.0.0.1:6379/0")  # not localhost: on Windows it tries ::1 first and stalls ~2 s, past the 0.5 s timeout
@@ -122,7 +123,8 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
         if mode == "batched":
             # FERRY_MAX_QUEUE_SIZE_<MODEL> (e.g. _RESNET50) overrides the shared bound for one model: a slow
             # model needs a smaller queue to drain within the timeout (bound ~= throughput x timeout).
-            # Each inference thread gets an equal share of the torch threads, so N batches at once use `threads` in all.
+            # Each inference thread gets an equal share of the torch threads, so N batches at once use `threads` in all
+            # (rounded down, at least 1: 10 threads and N=3 give 3 each, leaving one core unused).
             # Side effect for N > 1: torch keeps the last set_num_threads process-wide too, so any thread whose first torch op
             # comes after a worker started (preprocess and swap-load threads) runs at threads // N, not `threads`.
             init_worker = functools.partial(set_thread_torch_threads, max(1, threads // batch_workers))
