@@ -388,7 +388,7 @@ What it shows:
 - DistilBERT after shed-before-preprocess: 83.4 and 86.3 req/s vs 67.6 and 83.5 before. The new runs agree more closely, but the old repeat already reached 83.5, so with two runs each this is **not a clear improvement**. It is still far below the closed-loop max of about 140 req/s.
 - Limits off: nothing was rejected, but every request waited 12-17 s. Once replies take longer than the 5 s send period, each user sends again as soon as it gets an answer, so the test turns into a closed loop and 2x load was never reached (98 and 16.5 req/s arrived). These rows show what an unbounded queue costs in latency, not behavior at 2x.
 
-**Correction (2026-12-20):** the load in these runs was not steady. Locust sent it as one burst per second, which is why limits-on served far below the closed-loop max; see Part 8, "The load generator was lying". The no-crash result stands; the limits-on 200 rates above understate a steady 2x load.
+**Correction (2026-12-20):** the load in these runs was not steady. Locust sent it as one burst per second, which is why limits-on served far below the closed-loop max; see Part 8, "The load generator was lying". The no-crash result stands; the limits-on 200 rates above understate a steady 2x load. The re-run with spread-out arrivals is in Part 8, "Experiment 4: backpressure at 2x, with spread-out arrivals".
 
 The cache was measured separately against a real Redis; see the next section.
 
@@ -726,11 +726,33 @@ Same-session diagnostic (2026-12-20, daytime, DistilBERT, one run each; the mach
 | limits off | 100.2 |
 | closed loop, 100 users | 118.4 |
 
-The server used about 3.3-4.6 cores in every case, closed-loop saturation included, so CPU use could not tell these cases apart. What did: changing only the arrival pattern raised limits on from 82.3 to 102.8, about the limits-off level, so rejecting requests was not what cost throughput. One thing is still unexplained: limits on at 150 req/s, below capacity, served only 54-74 req/s. Experiment 4 will be re-run with the fix; the Phase 3 overload CSVs carry the same burst artifact.
+The server used about 3.3-4.6 cores in every case, closed-loop saturation included, so CPU use could not tell these cases apart. What did: changing only the arrival pattern raised limits on from 82.3 to 102.8, about the limits-off level, so rejecting requests was not what cost throughput. One thing is still unexplained: limits on at 150 req/s served only 54-74 req/s in these day runs (see the next section). Experiment 4 was re-run with the fix (next section); the Phase 3 overload CSVs carry the same burst artifact.
 
 The lesson: validate the load generator before trusting what it says about the server. An open-loop test is only open-loop if the arrivals really are spread out; plotting requests started per 100 ms, or reading the tool's dispatch code, would have shown the bursts on day one. A result that contradicts itself (limits off serving more than limits on) is a reason to check the measurement, not to invent an explanation for the server.
 
 **In simple words:** I thought customers were walking in one at a time at a steady pace. Actually the doorman was letting them in as one big crowd once a second. The line filled instantly, most of the crowd was turned away, the kitchen finished the few it let in and then stood around until the next crowd. My earlier guess ("turning people away is expensive") was wrong. The fix was telling each customer to show up at a random moment. Lesson: before blaming the kitchen, check how the customers actually arrive.
+
+### Experiment 4: backpressure at 2x, with spread-out arrivals
+
+Re-run on 2026-12-20, 15:59-16:19, with the burst fix, 3 repeats, commit ae10717. Daytime, but quiet: 0.34-0.83 background cores in every run. Open loop at 2x the Experiment 1 batched peak (57.8 req/s ResNet-50, 296 req/s DistilBERT); limits on = queue 64 for both models and 2 s timeout, limits off = queue 100,000 and 600 s. Medians of 3 (200s per second is `n_200` / 60 s; the CSV's `req_per_s` includes 429s):
+
+| model | limits | 200s per s | 429 | 504 | p99 of 200s |
+|---|---|---|---|---|---|
+| ResNet-50 | on | 28.77 (28.08-29.00) | 1,392 | 284 (272-293, about 8%) | 2.3 s |
+| ResNet-50 | off | 27.32 (26.65-27.45) | 0 | 0 | 9.5-9.7 s |
+| DistilBERT | on | 96.70 (96.45-106.97) | 11,958 | 0 | 0.71-0.77 s |
+| DistilBERT | off | 128.47 (128.45-129.97) | 0 | 0 | 10 s |
+
+What it shows:
+- It stays alive: 0 crashes, 0 connection errors and no 5xx other than 504 in all 12 runs.
+- Backpressure buys a short tail, not throughput. DistilBERT with limits on served about 25% less than with limits off (96.70 vs 128.47 req/s), while keeping p99 under 0.8 s instead of 10 s. ResNet-50 served about the same either way (28.77 vs 27.32).
+- Limits off never reached 2x: once replies take longer than the 5 s send period, the test turns into a closed loop at about capacity. Those rows show the latency cost of an unbounded queue.
+- ResNet-50 at the default queue of 64 got about 8% 504s, as in Phase 3: 64 is deeper than ResNet can drain in 2 s. Phase 3's re-run with `FERRY_MAX_QUEUE_SIZE_RESNET50=24` turned those into 429s; this run used 64, so it does not test that again.
+- The burst fix helped limits on for DistilBERT: median 81.9 req/s in the burst-affected run (kept in `results/exp4_burst_artifact/`) vs 96.70 now.
+
+Still open: with limits on, DistilBERT sheds below what it can serve. In a night diagnostic at 150 req/s (only about 17% above the 128.5 that limits off served), 45-46% of requests got 429 and only 81.0 and 82.6 req/s were served, while the server used 2.0-2.1 cores (about 3.3-4.6 when saturated in the day diagnostic, a different session). The server's own `/metrics` counts matched Locust's exactly, so it is real server behaviour. My guess, **not tested**: arrivals still bunch at sub-second scale (event-loop or client stalls), so the 64-slot queue overflows during a bunch while the batcher sits idle between bunches.
+
+**In simple words:** With customers now arriving at random moments, the restaurant again never fell over. With a line limit, the people who got served got their food in under a second (text kitchen) or about two seconds (photo kitchen); without one, everybody waited about ten seconds. But the line limit did not make the text kitchen serve more people; it served about a quarter fewer, and even at a crowd only a bit bigger than it can handle it turned nearly half away while the cooks had spare hands. I don't know why yet.
 
 ### Public demo: Cloudflare quick tunnel, a path filter and a per-IP rate limit
 
@@ -786,7 +808,7 @@ A fixed window allows up to 2x the limit across a window boundary (the end of on
 - **"Which batch size and wait did you pick?"** Batch 8, wait 5 ms. At 50 users anything from 4 up was equal within noise and batch 1 was 27-42% worse; the wait did nothing measurable because batches filled before the timer ran out. I would need a light-load run to see the cost of waiting.
 - **"How did you make the numbers trustworthy?"** Pinned cores for server and load generator, AC and idle-core preflight, warm-up discarded, 3 repeats as the outer loop and medians, a stall check, and background CPU recorded per run. 216 runs, 0 errors, 0 retries.
 - **"Tell me about a bug in your measurement."** My open-loop overload test was sending one burst per second instead of a steady rate: Locust starts each second's users together and constant_throughput keeps their phase. With a bounded queue, each burst was mostly rejected and the server then idled, so it looked like it served 82 req/s; with arrivals spread out it served 103 (same session, one run each). I had first guessed rejection overhead; that was wrong. Now I check the arrival pattern before trusting an overload test.
-- **"Does backpressure keep it alive at 2x?"** In every overload run with the final server settings (`--limit-concurrency` raised, 30 s keep-alive) so far: no crash, no 5xx, no connection errors. The clean 2x numbers with steady arrivals come from the Experiment 4 re-run [pending].
+- **"Does backpressure keep it alive at 2x?"** Yes: in Experiment 4 (12 runs, 2x load, arrivals spread out) no crash, no connection errors and no 5xx other than 504. With limits on, p99 of served requests was 0.71-0.77 s for DistilBERT and 2.3 s for ResNet-50, against 10 s and 9.5-9.7 s with no limit. It did not raise throughput: DistilBERT served 96.7 req/s with limits on vs 128.5 off, and ResNet-50 at the default queue of 64 got about 8% 504s (a queue of 24 fixed that in Phase 3).
 - **"How is the public demo protected?"** Cloudflare quick tunnel (outbound only, no open port), a Caddy filter that only passes `/health` and `/predict/*`, a per-IP limit in the app keyed by `CF-Connecting-IP` trusted only from the filter, IPv6 keyed by /64, admin routes behind a token and unreachable through the filter anyway.
 - **"Why is the rate limit in the app and not the proxy?"** Stock Caddy has no rate limiter, and the app already knows the real client IP. The cost: the window lives in one process's memory, so several workers would need a shared store such as Redis.
 - **"Fixed window vs token bucket?"** A fixed window is a counter per IP per minute, simplest to get right, but allows up to 2x the limit across a boundary. A token bucket or sliding window smooths bursts at the cost of more state per client.

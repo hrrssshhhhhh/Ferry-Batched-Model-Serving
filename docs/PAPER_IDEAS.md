@@ -23,7 +23,7 @@ A paper or arXiv preprint from Ferry to support MS CS (USA) applications. A clea
 
 - Baseline comparison: TorchServe and/or Triton (CPU backend) on the same machine and workloads.
 - More than one machine (another CPU type), or a mechanistic analysis of the results (thread scaling curves, padding cost, profiling).
-- Finished Experiment 4 (re-run with the burst fix) and an explanation of the open item: limits-on at 150 req/s served only 54-74 req/s.
+- Experiment 4 is re-run with the burst fix (3 repeats, Dec 20): at 2x load, limits on kept p99 at 0.71-0.77 s for DistilBERT vs 10 s with limits off, but served 96.7 vs 128.5 req/s; the fix raised the limits-on median from 81.9 to 96.7 req/s (night vs day sessions). Still needed: an explanation of the open item. With limits on at 150 req/s, only about 17% above capacity, 45-46% of DistilBERT requests got 429 and only 81-83 req/s were served (earlier day runs: 54-74), on 2.0-2.1 server cores; server-side counts equal Locust's. Untested guess: sub-second arrival bunching (event-loop or client stalls) overflows the queue while the batcher idles. Recording arrival timestamps would test it.
 - For finding 2: show the burst pattern directly (arrival timestamps), across Locust versions/settings, and the fix's effect with repeats.
 - Related work reading and a paper-style write-up (problem, method, results, threats to validity).
 

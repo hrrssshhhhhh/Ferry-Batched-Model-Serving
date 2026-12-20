@@ -24,9 +24,9 @@ Ferry is a model-serving server you build from scratch in Python: it takes reque
 
 - [x] One command (`docker compose up`) starts the server, Redis, Prometheus and Grafana
 - [x] Dynamic batcher written by you, with max batch size and max wait time settings
-- [ ] Backpressure: server returns 429 when the queue is full and never crashes under 2× overload
+- [x] Backpressure: server returns 429 when the queue is full and never crashes under 2× overload (Experiment 4: 12 runs at 2x, 0 crashes, 0 connection errors, no 5xx other than 504; ResNet-50 at the default queue of 64 got about 8% 504s, which `FERRY_MAX_QUEUE_SIZE_RESNET50=24` turned into 429s in Phase 3)
 - [x] Model versions swap live with zero failed requests
-- [ ] Five experiments run, each with a plot and a result line in the README (1, 2, 3, 5 done; 4 pending re-run)
+- [x] Five experiments run, each with a plot and a result line in the README
 - [x] Live demo on a cloud machine and CI tests passing on GitHub (deviation: the demo runs from the laptop through a Cloudflare quick tunnel, not a cloud machine; see Phase 6)
 - ~~Demo page on Vercel: a stranger can run a prediction and the 100-user burst from their phone~~ Dropped (Dec 20, 2026): see Phase 6b
 
@@ -168,16 +168,16 @@ Met: speed and accuracy tables in `results/README.md`, "Phase 4: PyTorch vs ONNX
 
 ### Phase 6 — Experiments, deploy, write-up (weeks 7–8)
 
-- [ ] Run the five experiments in the Experiments section with fixed settings; save CSVs and plots in `results/`
+- [x] Run the five experiments in the Experiments section with fixed settings; save CSVs and plots in `results/`
 - [x] Public demo from the laptop through a Cloudflare quick tunnel (no cloud, no cost); see docs/DEPLOY.md
 - [x] All benchmark numbers come from the laptop, not the public demo: the tunnel adds network noise. The tunnel run is a smoke test only
-- [ ] README: architecture diagram, results table, plots, how to run, design decisions, limitations (written; Experiment 4 row pending)
+- [x] README: architecture diagram, results table, plots, how to run, design decisions, limitations
 - [x] Record a 2-minute demo video or GIF of the dashboard under load (`docs/demo.gif`: 30-user run with live ResNet-50 swaps torch -> onnx-int8 -> torch, 0 failures)
-- [ ] Write the final resume bullets with your real numbers (`docs/RESUME.md`; the overload bullet waits for Experiment 4)
+- [x] Write the final resume bullets with your real numbers (`docs/RESUME.md`)
 
 **Done when:** a stranger can clone the repo, run one command and reproduce your main result.
 
-**Status (Dec 20, 2026):** Experiments 1, 2, 3 and 5 done: 3 repeats per point, 216 runs overnight with 0 errors and 0 retries, CSVs and plots in `results/`, write-up in `results/README.md` ("Phase 6"). Headline: batching raised DistilBERT peak throughput from 125.3 to 148.0 req/s (1 worker) and 197.9 (5 batch workers); ResNet-50 gained nothing (unbatched 36.4 vs batched 28.9 req/s peak); static INT8 cut ResNet-50 p95 by 82%. Experiment 4 is pending a re-run: its first run measured a Locust artifact (the open-loop load arrived as one burst per second), fixed in 3c602af; the Phase 3 overload CSVs carry the same artifact. Tunnel smoke test done (`results/tunnel_smoke.csv`, docs/DEPLOY.md). Demo GIF done (`docs/demo.gif`). Still open: Experiment 4 re-run, final resume bullet for overload.
+**Status (Dec 20, 2026):** Experiments 1, 2, 3 and 5 done: 3 repeats per point, 216 runs overnight with 0 errors and 0 retries, CSVs and plots in `results/`, write-up in `results/README.md` ("Phase 6"). Headline: batching raised DistilBERT peak throughput from 125.3 to 148.0 req/s (1 worker) and 197.9 (5 batch workers); ResNet-50 gained nothing (unbatched 36.4 vs batched 28.9 req/s peak); static INT8 cut ResNet-50 p95 by 82%. Experiment 4 re-run on Dec 20 (15:59-16:19, 12 runs, commit ae10717) after its first run measured a Locust artifact (the open-loop load arrived as one burst per second; fixed in 3c602af; the first run is kept in `results/exp4_burst_artifact/`, and the Phase 3 overload CSVs carry the same artifact). At 2x load with limits on: 0 crashes and 0 connection errors in 12 runs, p99 0.71-0.77 s (DistilBERT) and 2.3 s (ResNet-50) vs 9.5-10 s with limits off; DistilBERT served 96.7 req/s with limits on vs 128.5 off, and ResNet-50 at queue 64 got about 8% 504s. Tunnel smoke test done (`results/tunnel_smoke.csv`, docs/DEPLOY.md). Demo GIF done (`docs/demo.gif`). Still open: why limits on sheds DistilBERT load below capacity (see Open questions), final review, PR.
 
 ### Phase 6b — Live demo page (2–3 days, end of week 8): DROPPED
 
@@ -208,7 +208,7 @@ Each item names the phase where it should be settled. Details and numbers are in
 - [x] **Phase 6, Experiment 1:** Re-record the naive baselines (`baseline_threads1.csv`, `baseline.csv`): they were measured with thread spin-waiting on. Done as Experiment 1's naive mode (spinning off, 3 repeats, `exp1_batching.csv`): 30.2 (ResNet-50) and 122.1 (DistilBERT) req/s at 50 users; the old files are kept as recorded
 - [ ] **Before making DistilBERT INT8 a default:** Dynamic INT8 gives a different answer for 17 of 872 sentences depending on their batch-mates, and the cache keeps whichever answer came first. Options: serve fp32, try static INT8, or accept and document it
 - [ ] **Phase 6 (optional, skipped by ruling):** ResNet INT8 accuracy was calibrated and tested on the same 10 Imagenette classes; check on ImageNet-V2 for a general claim
-- [ ] **Phase 6, Experiment 4:** Re-run with the burst fix (3c602af) and report 200/s, 429 and 504 separately (`req_per_s` in the CSV includes 429s and `failures` counts only 504s). Then explain why limits on at 150 req/s (below capacity) served only 54-74 req/s in the diagnostic runs
+- [ ] **Phase 6, Experiment 4:** Re-run done (Dec 20, 3 repeats, 200/s, 429 and 504 reported separately in `results/README.md`). Still open: why limits on sheds DistilBERT load below capacity. At 150 req/s, only about 17% above the 128.5 req/s served with limits off, 45-46% got 429 and 81.0-82.6 req/s were served, on 2.0-2.1 server cores (night diagnostic, server `/metrics` counts equal to Locust's). Untested guess: sub-second arrival bunching overflows the 64-slot queue while the batcher idles between bunches
 - [ ] **Later (low priority):** Review nits from chunk B: a swap call cancelled mid-load releases the 409 guard while the load continues; the old model is freed on the event-loop thread (millisecond blip)
 
 ## Experiments and metrics

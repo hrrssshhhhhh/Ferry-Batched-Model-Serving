@@ -297,15 +297,33 @@ What this shows, and no more:
 - At 50 closed-loop users the queue always held about 33 requests and every batch was full (average 7.97-8.00), so the batcher never had to wait: the size limit closed every batch before any wait timer could matter. This experiment cannot show the latency/throughput trade-off of waiting; that needs light load (a few users, or an open-loop rate below capacity), which was not run.
 - This was the cleanest session of the night: background load 0.38-1.28 cores, no noisy rows, min-max spreads within 3% except ResNet-50 at wait 5 (28.42-29.97, 5%).
 
-### Experiment 4: backpressure at 2x load (pending re-run)
+### Experiment 4: backpressure at 2x load (`exp4_backpressure.csv`)
 
-Setup: open loop (`ResnetOpenUser` / `DistilbertOpenUser`, one request per user every 5 s) at 2x the Experiment 1 batched peak: 57.8 req/s for ResNet-50 (289 users) and 296 req/s for DistilBERT (1,480 users), limits on (queue 64, queue timeout 2 s) vs off (queue 100,000, timeout 600 s), 3 repeats.
+![Experiment 4: non-200 answers and p99 over time, limits on vs off](plots/exp4_backpressure.png)
 
-**Not reported yet.** The rows now in `exp4_backpressure.csv` and `exp4_backpressure_timeline.csv` were recorded before commit 3c602af and carry the load-generator burst artifact described below. They are kept as recorded, not as a result, and get replaced by the re-run. Note for reading that CSV: `req_per_s` counts every answer including 429s, and `failures` counts only 504s (429 is not a Locust failure). The re-run table reports 200/s, 429 and 504 separately.
+Setup: open loop (`ResnetOpenUser` / `DistilbertOpenUser`, one request per user every 5 s, each user's first request delayed by a random 0-5 s so arrivals are spread out; fix 3c602af, see below) at 2x the Experiment 1 batched peak: 57.8 req/s for ResNet-50 (289 users) and 296 req/s for DistilBERT (1,480 users). Limits on = the defaults, queue 64 for both models and queue timeout 2 s (not the ResNet-50 queue of 24 from Phase 3); limits off = queue 100,000, timeout 600 s. 3 repeats, server at commit ae10717. Re-run on 2026-12-20, 15:59-16:19. It ran in the daytime, unlike the rest of the grid, but the machine was quiet: background load 0.34-0.83 cores in every row, largest gap in Locust's history 2 s, `attempts` 1 everywhere. The first, burst-affected run (commit 56e79c1) is kept in `exp4_burst_artifact/` as the record of the artifact, not as a result.
 
-<!-- EXP4 TABLE: fill after re-run -->
+Reading the CSV: `req_per_s` counts every answer including 429s (it is the arrival rate as answered), and `failures` counts only 504s (429 is not a Locust failure). The table gives served 200s per second (`n_200` / 60 s) and the 429 and 504 counts separately. Median of 3 runs (min-max):
 
-Result line: pending re-run ("0 crashes and bounded p99 with backpressure vs N failures without").
+| model | limits | arrival req/s | 200s per s | 429 | 504 | p50 / p99 of 200s (ms) |
+|---|---|---|---|---|---|---|
+| resnet50 | on | 56.73 (56.72-57.04) | 28.77 (28.08-29.00) | 1,392 (1,374-1,403) | 284 (272-293) | 1,900 / 2,300 |
+| resnet50 | off | 27.56 (26.96-27.65) | 27.32 (26.65-27.45) | 0 | 0 | 9,200 / 9,600 (9,500-9,700) |
+| distilbert | on | 296.77 (296.57-297.96) | 96.70 (96.45-106.97) | 11,958 (11,335-11,973) | 0 | 400 / 760 (710-770) |
+| distilbert | off | 128.89 (128.83-130.46) | 128.47 (128.45-129.97) | 0 | 0 | 9,900 / 10,000 |
+
+In all 12 runs: 0 other 5xx, 0 connection errors, server alive at the end.
+
+Result line: **At 2x load with limits on, the server stayed up in all 12 runs (0 crashes, 0 5xx other than 504, 0 connection errors) and kept the p99 of served requests at 2.3 s (ResNet-50) and 0.71-0.77 s (DistilBERT), against 9.5-9.7 s and 10 s with limits off, where nothing was rejected but every request waited.** Limits on served about 5% more ResNet-50 requests (28.77 vs 27.32 req/s) and about 25% fewer DistilBERT requests (96.70 vs 128.47 req/s).
+
+What this shows, and no more:
+- Limits off never reached 2x. Once replies take longer than the 5 s send period, each user sends its next request as soon as the last one returns, so the load turns closed loop at about the server's capacity (27.3 and 128.5 req/s served). Those rows show what an unbounded queue costs in latency (p50 9-10 s), not what happens at 2x arrivals. Limits on did get the 2x arrival rate (56.7-57.0 of 57.8, 296.6-298.0 of 296).
+- ResNet-50, limits on: 40.6-41.5% of requests got 429 and 8.0-8.7% got 504. The default queue of 64 is deeper than ResNet-50 can drain within the 2 s timeout (about 29 req/s x 2 s, minus the running batch and the batch being collected, leaves room for about 42), so requests at the back time out instead of being turned away. Phase 3 already showed that `FERRY_MAX_QUEUE_SIZE_RESNET50=24` turns those 504s into 429s (0 504s in two runs, see the Phase 3 re-run above; measured under the burst artifact); this run used 64 and does not test 24.
+- DistilBERT, limits on: 63.9-67.4% of requests got 429, 0 got 504. The burst fix raised the served rate: the burst-affected run served 81.2-82.3 200s per second (median 81.9), this run 96.45-106.97 (median 96.70). The day diagnostic below gave the same direction (82.3 -> 102.8, one run each).
+- DistilBERT, limits on still serves about 25% less than limits off (96.70 vs 128.47), so backpressure here bought a short tail, not throughput. Why is not known; see the open question below.
+- The timeline plot shows both effects are steady over the 60 s: with limits on, 429s and p99 stay flat from the first 10 s window; with limits off, p99 sits at 9-10 s from the first window. The limits-off lines stop at 50 s because those runs have no 60 s window in the timeline CSV (5 windows, not 6); not investigated.
+
+**Open question: limits on sheds below what the server can serve.** A night diagnostic (3 runs, DistilBERT, limits on, the burst fix in place) checked whether this is real. At 150 req/s, only about 17% above the 128.5 req/s that limits off served here, 45-46% of requests got 429 (4,139 and 4,044 of 9,000) and only 81.0 and 82.6 req/s were served; at 296 req/s it served 103.6. The server's own `/metrics` counts of 200s and 429s matched Locust's exactly in all 3 runs, so this is server behaviour, not a counting artifact. While shedding, the server used 2.0-2.1 cores at 150 req/s and 2.7 at 296 req/s, against 3.3-4.6 cores in the day diagnostic below, closed-loop saturation included (a different session, so a rough comparison), so it probably had CPU to spare. A likely reason, **not tested**: arrivals still bunch at sub-second scale (event-loop or client-side stalls), so the 64-slot queue overflows during a bunch while the batcher idles between bunches. Listed as open in `docs/PAPER_IDEAS.md`.
 
 **What went wrong in the first run, and the fix.** Limits on served far below capacity (DistilBERT about 82 req/s of 200s against a closed-loop peak of about 148), and limits off served more, which made no sense for a server that was supposedly overloaded both times. The main cause was the load generator, not the server. Locust 2.48 dispatches `floor(spawn_rate)` users at once on each 1 s tick (`locust/dispatch.py`, lines 212-214), and `constant_throughput(0.2)` keeps each user's phase from then on. So users spawned on the same tick fire together forever, and the "steady 296 req/s" open loop actually arrived as one burst of about 296 requests per second. With limits on, the server admitted about 80 per burst (the queue of 64 plus the batch being collected and the batch running), answered the rest 429, drained the admitted requests and then had nothing to do until the next burst. Limits off kept every request in the unbounded queue, so the server was never idle and served more. The fix (3c602af): `OpenUser.on_start` sleeps `random.uniform(0, 5)` s before the first request, which spreads the users' phases over the 5 s period.
 
@@ -318,7 +336,7 @@ Same-session diagnostic, 2026-12-20 daytime, DistilBERT, 10 torch threads, one r
 | limits off, 2x | 100.2 |
 | closed loop, 100 users | 118.4 |
 
-The server used about 3.3-4.6 cores in every one of these runs, closed-loop saturation included, a range too wide to tell the runs apart, so CPU use neither confirms nor rules out idle time between bursts. The evidence for the burst explanation is that changing only the arrival pattern raised limits on from 82.3 to 102.8, about the limits-off level, which also means rejecting requests was not what cost throughput. Still unexplained: limits on at 150 req/s (below the closed-loop peak) served only 54-74 req/s in diagnostic runs. One run each, so these numbers show the direction of the fix, not its size.
+The server used about 3.3-4.6 cores in every one of these runs, closed-loop saturation included, a range too wide to tell the runs apart, so CPU use neither confirms nor rules out idle time between bursts. The evidence for the burst explanation is that changing only the arrival pattern raised limits on from 82.3 to 102.8, about the limits-off level, which also means rejecting requests was not what cost throughput. One run each, so these numbers show the direction of the fix, not its size; the 3-repeat re-run above (81.9 -> 96.70 median) confirms the direction. Still unexplained: limits on at 150 req/s served only 54-74 req/s in these day runs and 81.0-82.6 in the night diagnostic (see the open question above).
 
 ### Experiment 5: PyTorch vs ONNX Runtime vs INT8 (`exp5_backends.csv`)
 
