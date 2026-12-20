@@ -388,6 +388,8 @@ What it shows:
 - DistilBERT after shed-before-preprocess: 83.4 and 86.3 req/s vs 67.6 and 83.5 before. The new runs agree more closely, but the old repeat already reached 83.5, so with two runs each this is **not a clear improvement**. It is still far below the closed-loop max of about 140 req/s.
 - Limits off: nothing was rejected, but every request waited 12-17 s. Once replies take longer than the 5 s send period, each user sends again as soon as it gets an answer, so the test turns into a closed loop and 2x load was never reached (98 and 16.5 req/s arrived). These rows show what an unbounded queue costs in latency, not behavior at 2x.
 
+**Correction (2026-12-20):** the load in these runs was not steady. Locust sent it as one burst per second, which is why limits-on served far below the closed-loop max; see Part 8, "The load generator was lying". The no-crash result stands; the limits-on 200 rates above understate a steady 2x load.
+
 The cache was measured separately against a real Redis; see the next section.
 
 **In simple words:** I flooded the restaurant with twice as many customers as it can serve. It never fell over. The text kitchen turned the extra people away politely. The photo kitchen let too many people into a long line, and about a quarter of them waited too long and were sent home with nothing; after I shortened that line to 24, nobody was sent home after waiting in either of my two test runs; the extra people were turned away at the door instead. Checking the line before taking anyone's coat didn't clearly speed up the text kitchen; two runs each are not enough to claim it. And with no line limit at all, everybody got served, but 12 to 17 seconds late, which is the whole reason the limits exist.
@@ -658,6 +660,90 @@ I ran the whole stack from a clean build and drove it with Locust from the host:
 
 ---
 
+## Part 8 · Phase 6: the five experiments, and the public demo
+
+Phase 6 turns "I built a server" into "I measured what each design choice buys". Full tables in `results/README.md` ("Phase 6").
+
+**In simple words:** Earlier phases built the restaurant. This phase timed it properly, many times, and wrote down what each idea was really worth.
+
+### The experiment harness (`scripts/run_experiments.py`)
+
+One entry point runs all five experiments and writes one CSV per experiment. Every run gets a fresh server, a 30 s warm-up that is thrown away and a 60 s measured window; the server is pinned to logical cores 0-9 and Locust to 10-11; a preflight refuses to start on battery or with busy cores, and AC is re-checked before every run. Each point runs 3 times, and the repeat is the **outer** loop: every point runs once before any point runs twice, so a slow drift over the night (temperature, background jobs) hits all points alike instead of landing on one. The table reports the median of 3. Every row also records the background CPU of all other processes (`other_cpu_cores`), the longest gap in Locust's per-second history (a gap over 3 s means the machine stalled; the run is repeated on a fresh server), the number of attempts, and the commit. Rows are written as soon as each run finishes and `--resume` skips finished points, because a 6.5 hour job on a laptop will be interrupted. It was, twice, and still finished: 216 rows, 0 errors, 0 retries.
+
+**In simple words:** A robot runs every test three times in a fair order, writes each result down the moment it has it, and notes how busy the rest of the laptop was. If the laptop dozes off or gets interrupted, the robot picks up where it stopped.
+
+### Why the median of 3, and why background CPU is recorded
+
+A single run on a laptop is not a result. Windows' WMI provider and Defender wake up in bursts and took 0.3-4.1 cores during the benchmarks; 1-user runs moved by up to about 50% with it (one DistilBERT 1-user run gave 50.1 req/s with 0.3 background cores, against 31.5-32.4 with about 2.4). The median of 3 ignores one bad run, the min-max shows the spread, and `other_cpu_cores` lets a reader check whether a strange row was a noisy one (more than 3 background cores: 23 of 120 rows in Experiment 1, almost all ResNet-50 at 50-200 users).
+
+**In simple words:** The laptop has housemates who sometimes start the washing machine while I'm timing the kitchen. Running each test three times and taking the middle one, and noting when the washing machine was on, keeps one noisy evening from fooling me.
+
+### Experiment 1: batching on vs off, and several smaller batches
+
+Three server modes at 1-200 users. **Naive** is not a one-at-a-time server: it is a plain `def` route, so Starlette's thread pool runs many requests in parallel, each its own model call on 1 torch thread. **Batched** is one batch worker on all 10 threads. **Multi-N** (`FERRY_BATCH_WORKERS=N`) runs up to N batches per model at once, each on 10 / N threads.
+
+| | naive peak | batched peak | multi-5 peak |
+|---|---|---|---|
+| DistilBERT req/s | 125.3 | 148.0 | 197.9 |
+| ResNet-50 req/s | 36.4 (at 10 users) | 28.9 | 32.3 |
+
+DistilBERT gains from batching (1.21x at 50 users, the same as Phase 4) and gains more from splitting the cores across several smaller batches: 5 workers on 2 threads each served 1.34x one worker on 10 threads, with lower p95 (360 vs 410 ms). ResNet-50 never beats naive in throughput: ten one-thread requests side by side already keep the ten cores busy with large convolutions, and a batch on 10 intra-op threads pays for splitting and synchronising each layer's work. Splitting into 2 workers closes the gap at 50 users (31.1 vs 30.2 req/s naive, within run-to-run spread) but never reaches naive's 36.4 peak at 10 users. Batching does help the tail under heavy load: at 200 users ResNet-50 p99 was 7.2 s batched against 12 s naive, DistilBERT 1.5 s against 5.0 s.
+
+The general lesson about CPU batching: batching amortises fixed per-call overhead and turns many small matrix multiplies into fewer bigger ones. On a GPU the gain is large because one request cannot fill thousands of cores. On a 10-core CPU, ten independent requests already fill the cores, so batching only pays where per-call overhead is a large share of the work (small models like DistilBERT on short sentences) and where intra-op threading scales poorly. How many threads each call gets matters as much as batching itself.
+
+**In simple words:** For the sentence model, grouping orders helped, and running five small trays at once on two burners each helped even more than one big tray on ten burners. For the photo model, ten cooks each making one whole dish was already as efficient as it gets, so trays didn't help. Trays did keep the unluckiest customer from waiting as long when the restaurant was packed.
+
+### Experiments 2 and 3: batch size and max wait
+
+At 50 users, batch size 1 was clearly worst (ResNet-50 27% and DistilBERT 42% below the best); from 4 to 32 the medians differ by less than the spread between runs, so no single best size is claimed (4-8 for ResNet-50, 8-32 for DistilBERT). Batch 32 never filled (average about 25): with one batch running and one forming, 50 users cannot fill two batches of 32.
+
+`max_wait_ms` from 0 to 50 changed nothing measurable (ResNet-50 29.2-29.7 req/s, DistilBERT 147.3-149.3, p95 flat). The queue always held about 33 requests, so every batch was full the moment it was formed and the wait timer never ran out. The wait setting only matters when the queue is short, at light load, which these runs did not cover.
+
+The lesson is about experiment design: the fixed load decides what an experiment can show. A wait-time experiment at saturation measures nothing about waiting.
+
+**In simple words:** The bus was always full the moment it pulled in, so telling the driver to wait longer for passengers made no difference. To see what waiting costs, I would have to test at a quiet hour, when the bus actually waits.
+
+### Experiment 5: ONNX Runtime and INT8 again
+
+Same batched settings at 50 users, three backends. Static INT8 served ResNet-50 at 146.4 req/s vs 26.2 on PyTorch (5.6x), p95 390 vs 2,200 ms, with no measurable accuracy loss (87.44% vs 87.18% top-1, within noise). Dynamic INT8 served DistilBERT at 272.7 vs 129.3 (2.1x), p95 220 vs 490 ms, for 0.8-0.9 accuracy points. The ONNX and INT8 numbers repeat Phase 4 within a few percent. The PyTorch rows were lower than the same settings in other experiments that night (DistilBERT 129 vs 145-149), so these ratios are on the high side; against Experiment 3's identical point, DistilBERT INT8 is 1.83x.
+
+In a closed loop with a fixed number of users, latency is about users divided by throughput (Little's law), so "INT8 cut p95 by 82%" is the throughput gain seen from the user's side, not the time of one forward pass.
+
+**In simple words:** Rounded ingredients again made the photo kitchen over five times faster with the same answers, and the text kitchen twice as fast with a few more mistakes. Customers waited less mostly because the line moved faster.
+
+### The load generator was lying (Experiment 4 and Phase 3)
+
+Experiment 4 sends an open-loop load at 2x capacity with the queue limits on and off. The first run made no sense: with limits on (queue 64, 2 s timeout), DistilBERT served about 82 req/s, far below its closed-loop peak of about 148, and limits off served more. The Phase 3 notes had guessed "rejection overhead" for the same pattern. That guess was wrong.
+
+The cause was the load generator. Locust 2.48 starts `floor(spawn_rate)` users together on each 1 s tick (`locust/dispatch.py`, lines 212-214), and `constant_throughput(0.2)` keeps each user's phase: every user started on the same tick sends its request at the same instant, every 5 s, forever. So a "steady 296 req/s" arrived as one burst of about 296 requests per second. With limits on, each burst filled the queue: about 80 were admitted (64 queued plus the batch being collected and the batch running), the rest got 429, the server worked through the 80 in about half a second, then sat with nothing to do until the next burst. Limits off kept the whole burst in the unbounded queue, so the server never idled and served more. The fix (commit 3c602af): each open-loop user sleeps a random 0-5 s before its first request, spreading the phases over the period.
+
+Same-session diagnostic (2026-12-20, daytime, DistilBERT, one run each; the machine was slower by day than in the night benchmark):
+
+| run | 200s per second |
+|---|---|
+| limits on, before the fix | 82.3 |
+| limits on, after the fix | 102.8 |
+| limits off | 100.2 |
+| closed loop, 100 users | 118.4 |
+
+The server used about 3.3-4.6 cores in every case, closed-loop saturation included, so CPU use could not tell these cases apart, and rejecting requests was not what cost throughput. The time pattern of the arrivals did. One thing is still unexplained: limits on at 150 req/s, below capacity, served only 54-74 req/s. Experiment 4 is re-run with the fix; the Phase 3 overload CSVs carry the same burst artifact.
+
+The lesson: validate the load generator before trusting what it says about the server. An open-loop test is only open-loop if the arrivals really are spread out; plotting requests started per 100 ms, or reading the tool's dispatch code, would have shown the bursts on day one. A result that contradicts itself (limits off serving more than limits on) is a reason to check the measurement, not to invent an explanation for the server.
+
+**In simple words:** I thought customers were walking in one at a time at a steady pace. Actually the doorman was letting them in as one big crowd once a second. The line filled instantly, most of the crowd was turned away, the kitchen finished the few it let in and then stood around until the next crowd. My earlier guess ("turning people away is expensive") was wrong. The fix was telling each customer to show up at a random moment. Lesson: before blaming the kitchen, check how the customers actually arrive.
+
+### Public demo: Cloudflare quick tunnel, a path filter and a per-IP rate limit
+
+The demo runs from the laptop: `cloudflared` opens an outbound tunnel to Cloudflare, so no port is opened on the router and nothing costs money. In front of the api sits a Caddy path filter that forwards only `/health` and `/predict/*`; `/metrics` (no auth), `/admin/*` and `/docs` answer 404 from outside. The rate limit lives in the app (stock Caddy has none): a fixed one-minute window per client IP on `/predict`, answering 429 with `Retry-After: 60`. Through the tunnel every request comes from the filter container, so the app takes the client IP from Cloudflare's `CF-Connecting-IP` header, but only when the connection's peer is the filter's resolved address; a direct client sending that header is keyed by its own address, so it cannot pose as someone else. IPv6 clients are keyed by their /64, because one client controls a whole /64 and could otherwise rotate addresses to dodge the limit.
+
+Smoke test through the tunnel: `/health` and `/predict` 200; `/metrics`, `/admin/models`, `/docs`, `/openapi.json` 404; a request carrying its own `CF-Connecting-IP` got 403 from Cloudflare itself; 70 parallel predicts at a 30/min limit gave 13 x 200 and 57 x 429 (the window already held earlier requests). A 30 s, 5-user Locust run with the limit raised: 897 requests, 0 failures, DistilBERT p50 110 ms, ResNet-50 p50 250 ms. Those latencies include the internet round trip, so the tunnel run is a smoke test, never a benchmark.
+
+A fixed window allows up to 2x the limit across a window boundary (the end of one minute plus the start of the next); a sliding window or token bucket would smooth that, at the cost of more state per client.
+
+**In simple words:** The public door is a tunnel from my laptop to Cloudflare. A bouncer at the door only lets people reach the order counter; the back office is invisible. Each visitor gets 30 orders a minute, and the bouncer reads the visitor's ID from Cloudflare's stamp, which nobody outside can forge. It's for showing the restaurant to strangers, not for timing it.
+
+---
+
 ## Quick interview answers (so far)
 
 - **"Why not just use Triton or Ray Serve?"** They already do dynamic batching; I built my own to understand the mechanics, then modelled the design on theirs (size-or-timeout, max queue delay).
@@ -691,3 +777,16 @@ I ran the whole stack from a clean build and drove it with Locust from the host:
 - **"How can you see a live swap on the dashboard?"** Requests are labelled with the version that actually ran them, so after an activate call a second `version` series appears and the old one flattens, with no restart.
 - **"Why is Redis not published in Compose, and where does the Grafana password come from?"** Redis stays on the internal network (the API reaches it by service name; nothing outside can). The Grafana password comes from a git-ignored `.env`, and Compose refuses to start without it instead of using `admin/admin`.
 - **"How is the Docker image built to be fast and safe?"** Dependencies and baked model weights come before `COPY app`, so a code edit rebuilds one small layer; `HF_HUB_OFFLINE=1`, a non-root user, one uvicorn worker (swap state is per process), the admin token injected at run time, and `stop_grace_period` 35 s above uvicorn's 30 s drain.
+
+## Quick interview answers (Phase 6)
+
+- **"Did batching help, in the end?"** For DistilBERT yes: peak throughput 125 req/s unbatched, 148 batched, 198 with 5 batch workers on 2 threads each (1.58x). For ResNet-50 on this CPU no: unbatched peaked at 36 req/s, batched at 29. It did cut the 200-user tail (ResNet-50 p99 7.2 s vs 12 s).
+- **"Why does batching help less on CPU than on GPU?"** One request already uses a CPU core fully, and ten parallel requests fill ten cores. A GPU has thousands of cores that one request cannot fill. On CPU, batching only pays where per-call overhead is a big share of the work, and the thread split matters as much as the batch.
+- **"What is your naive baseline, exactly?"** Parallel unbatched requests: a sync route in the thread pool, each request its own model call on 1 torch thread. Comparing against a one-at-a-time server would flatter batching.
+- **"Which batch size and wait did you pick?"** Batch 8, wait 5 ms. At 50 users anything from 4 up was equal within noise and batch 1 was 27-42% worse; the wait did nothing measurable because batches filled before the timer ran out. I would need a light-load run to see the cost of waiting.
+- **"How did you make the numbers trustworthy?"** Pinned cores for server and load generator, AC and idle-core preflight, warm-up discarded, 3 repeats as the outer loop and medians, a stall check, and background CPU recorded per run. 216 runs, 0 errors, 0 retries.
+- **"Tell me about a bug in your measurement."** My open-loop overload test was sending one burst per second instead of a steady rate: Locust starts each second's users together and constant_throughput keeps their phase. With a bounded queue, each burst was mostly rejected and the server then idled, so it looked like it served 82 req/s; with arrivals spread out it served 103 (same session, one run each). I had first guessed rejection overhead; that was wrong. Now I check the arrival pattern before trusting an overload test.
+- **"Does backpressure keep it alive at 2x?"** In every overload run so far: no crash, no 5xx, no connection errors. The clean 2x numbers with steady arrivals come from the Experiment 4 re-run [pending].
+- **"How is the public demo protected?"** Cloudflare quick tunnel (outbound only, no open port), a Caddy filter that only passes `/health` and `/predict/*`, a per-IP limit in the app keyed by `CF-Connecting-IP` trusted only from the filter, IPv6 keyed by /64, admin routes behind a token and unreachable through the filter anyway.
+- **"Why is the rate limit in the app and not the proxy?"** Stock Caddy has no rate limiter, and the app already knows the real client IP. The cost: the window lives in one process's memory, so several workers would need a shared store such as Redis.
+- **"Fixed window vs token bucket?"** A fixed window is a counter per IP per minute, simplest to get right, but allows up to 2x the limit across a boundary. A token bucket or sliding window smooths bursts at the cost of more state per client.

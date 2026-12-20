@@ -22,12 +22,12 @@ Ferry is a model-serving server you build from scratch in Python: it takes reque
 
 ### Definition of done
 
-- [ ] One command (`docker compose up`) starts the server, Redis, Prometheus and Grafana
-- [ ] Dynamic batcher written by you, with max batch size and max wait time settings
+- [x] One command (`docker compose up`) starts the server, Redis, Prometheus and Grafana
+- [x] Dynamic batcher written by you, with max batch size and max wait time settings
 - [ ] Backpressure: server returns 429 when the queue is full and never crashes under 2× overload
-- [ ] Model versions swap live with zero failed requests
-- [ ] Five experiments run, each with a plot and a result line in the README
-- [ ] Live demo on a cloud machine and CI tests passing on GitHub
+- [x] Model versions swap live with zero failed requests
+- [ ] Five experiments run, each with a plot and a result line in the README (1, 2, 3, 5 done; 4 pending re-run)
+- [x] Live demo on a cloud machine and CI tests passing on GitHub (deviation: the demo runs from the laptop through a Cloudflare quick tunnel, not a cloud machine; see Phase 6)
 - [ ] Demo page on Vercel: a stranger can run a prediction and the 100-user burst from their phone
 
 ## Tech stack
@@ -169,13 +169,15 @@ Met: speed and accuracy tables in `results/README.md`, "Phase 4: PyTorch vs ONNX
 ### Phase 6 — Experiments, deploy, write-up (weeks 7–8)
 
 - [ ] Run the five experiments in the Experiments section with fixed settings; save CSVs and plots in `results/`
-- [ ] Public demo from the laptop through a Cloudflare quick tunnel (no cloud, no cost); see docs/DEPLOY.md
-- [ ] All benchmark numbers come from the laptop, not the public demo: the tunnel adds network noise. The tunnel run is a smoke test only
-- [ ] README: architecture diagram, results table, plots, how to run, design decisions, limitations
+- [x] Public demo from the laptop through a Cloudflare quick tunnel (no cloud, no cost); see docs/DEPLOY.md
+- [x] All benchmark numbers come from the laptop, not the public demo: the tunnel adds network noise. The tunnel run is a smoke test only
+- [ ] README: architecture diagram, results table, plots, how to run, design decisions, limitations (written; Experiment 4 row pending)
 - [ ] Record a 2-minute demo video or GIF of the dashboard under load
-- [ ] Write the final resume bullets with your real numbers
+- [ ] Write the final resume bullets with your real numbers (`docs/RESUME.md`; the overload bullet waits for Experiment 4)
 
 **Done when:** a stranger can clone the repo, run one command and reproduce your main result.
+
+**Status (Dec 20, 2026):** Experiments 1, 2, 3 and 5 done: 3 repeats per point, 216 runs overnight with 0 errors and 0 retries, CSVs and plots in `results/`, write-up in `results/README.md` ("Phase 6"). Headline: batching raised DistilBERT peak throughput from 125.3 to 148.0 req/s (1 worker) and 197.9 (5 batch workers); ResNet-50 gained nothing (unbatched 36.4 vs batched 28.9 req/s peak); static INT8 cut ResNet-50 p95 by 82%. Experiment 4 is pending a re-run: its first run measured a Locust artifact (the open-loop load arrived as one burst per second), fixed in 3c602af; the Phase 3 overload CSVs carry the same artifact. Tunnel smoke test done (`results/tunnel_smoke.csv`, docs/DEPLOY.md). Still open: Experiment 4 re-run, demo GIF, final resume bullet for overload.
 
 ### Phase 6b — Live demo page (2–3 days, end of week 8)
 
@@ -199,10 +201,12 @@ Each item names the phase where it should be settled. Details and numbers are in
 - [x] **Phase 5:** Run the server as a single uvicorn worker: live-swap state lives in one process, so with several workers an activate call reaches only one of them. Pass `FERRY_ADMIN_TOKEN` when the container starts, never in the Dockerfile or image
 - [x] **Phase 5:** Label metrics by the version that served each request (the `version` field), not by `/health`'s `backend`, which only shows the startup backend
 - [x] **Before the Phase 6 benchmarks:** Background load is not caused by a plain CPU load or by the harness's psutil snapshots: it is just as high with the machine idle (1.1-2.3 cores, `scripts/probe_background.py`, two runs). `WmiPrvSE` is bursty (0.3-1.4 cores) and is queried by Dell agents and Windows' own services (the single client behind each burst, and WmiPrvSE under a real server plus Locust, were not tested); see `results/README.md` ("Background CPU before Phase 6"). Quit Dell apps and other windows for benchmark runs; keep `other_cpu_cores` recorded
-- [ ] **Phase 6, Experiments 1–3:** Batching loses to the naive server (1 thread per request, many in parallel) in 5 of 6 cases at 50 users; only PyTorch DistilBERT gains (1.21x). Untested hypotheses: one call over 10 threads scales worse than 10 one-thread calls; DistilBERT batches pad to the longest sentence. Try several smaller batches in parallel (for example 2–3 batch workers with 3–5 threads each)
-- [ ] **Phase 6, Experiment 1:** Re-record the naive baselines (`baseline_threads1.csv`, `baseline.csv`): they were measured with thread spin-waiting on
+- [x] **Phase 6, Experiments 1–3:** Batching loses to the naive server (1 thread per request, many in parallel) in 5 of 6 cases at 50 users; only PyTorch DistilBERT gains (1.21x). Untested hypotheses: one call over 10 threads scales worse than 10 one-thread calls; DistilBERT batches pad to the longest sentence. Try several smaller batches in parallel (for example 2–3 batch workers with 3–5 threads each)
+  - Answered (Dec 20, Experiment 1, `FERRY_BATCH_WORKERS`): for DistilBERT, 5 workers x 2 threads gave 197.9 req/s at 50 users, 1.34x one worker on 10 threads and 1.62x naive, so one call over 10 threads does scale worse. For ResNet-50, 2 workers gave 31.1 vs 28.9 (one worker) and 30.2 (naive): the gap closes, naive is not beaten, and naive's 36.4 peak at 10 users stays the best. Padding was not tested.
+- [x] **Phase 6, Experiment 1:** Re-record the naive baselines (`baseline_threads1.csv`, `baseline.csv`): they were measured with thread spin-waiting on. Done as Experiment 1's naive mode (spinning off, 3 repeats, `exp1_batching.csv`): 30.2 (ResNet-50) and 122.1 (DistilBERT) req/s at 50 users; the old files are kept as recorded
 - [ ] **Before making DistilBERT INT8 a default:** Dynamic INT8 gives a different answer for 17 of 872 sentences depending on their batch-mates, and the cache keeps whichever answer came first. Options: serve fp32, try static INT8, or accept and document it
-- [ ] **Phase 6 (optional):** ResNet INT8 accuracy was calibrated and tested on the same 10 Imagenette classes; check on ImageNet-V2 for a general claim
+- [ ] **Phase 6 (optional, skipped by ruling):** ResNet INT8 accuracy was calibrated and tested on the same 10 Imagenette classes; check on ImageNet-V2 for a general claim
+- [ ] **Phase 6, Experiment 4:** Re-run with the burst fix (3c602af) and report 200/s, 429 and 504 separately (`req_per_s` in the CSV includes 429s and `failures` counts only 504s). Then explain why limits on at 150 req/s (below capacity) served only 54-74 req/s in the diagnostic runs
 - [ ] **Later (low priority):** Review nits from chunk B: a swap call cancelled mid-load releases the 409 guard while the load continues; the old model is freed on the event-loop thread (millisecond blip)
 
 ## Experiments and metrics
@@ -258,12 +262,12 @@ Add Ferry to the resume only after Phase 6, with real numbers in place of the br
 ### README checklist
 
 - [ ] One-line summary and a GIF of the dashboard under load at the top
-- [ ] Architecture diagram
+- [x] Architecture diagram (does not show the tunnel, path filter or rate limit; the README adds a text line for the public path)
 - [ ] Results table and the five plots, each with one sentence of interpretation
-- [ ] `docker compose up` quick start that works on a clean machine
-- [ ] Design decisions: why asyncio, why size-or-timeout batching, why 429 instead of an unbounded queue
-- [ ] Limitations and what you would build next (GPU support, multiple workers sharing a Redis queue, autoscaling)
-- [ ] Credits: Triton and Ray Serve as the production systems the design follows
+- [x] `docker compose up` quick start that works on a clean machine
+- [x] Design decisions: why asyncio, why size-or-timeout batching, why 429 instead of an unbounded queue
+- [x] Limitations and what you would build next (GPU support, multiple workers sharing a Redis queue, autoscaling)
+- [x] Credits: Triton and Ray Serve as the production systems the design follows
 
 ### Interview talking points
 
