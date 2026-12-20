@@ -1,8 +1,15 @@
 # Ferry: Batched Model Serving
 
+[![CI](https://github.com/hrrssshhhhhh/Ferry-Batched-Model-Serving/actions/workflows/ci.yml/badge.svg)](https://github.com/hrrssshhhhhh/Ferry-Batched-Model-Serving/actions/workflows/ci.yml)
+
 A model-serving server built from scratch in Python. It takes requests from many users at once, groups them into batches with a hand-written dynamic batcher (size-or-timeout, modelled on Triton and Ray Serve), runs them through ResNet-50 and DistilBERT SST-2 on PyTorch or ONNX Runtime, and stays up under overload by answering 429 instead of queueing forever. Around that core: a Redis result cache, live model swaps between batches, Prometheus metrics with a Grafana dashboard, Docker Compose, CI, and a public demo through a Cloudflare tunnel with a path filter and a per-IP rate limit. Five experiments measure what each design choice buys on a laptop CPU, including where it bought nothing.
 
-Status (Dec 20, 2026): Phases 0-5 done; Phase 6 experiments 1-5 done (3 repeats each; Experiment 4 re-run twice after fixing a two-step load-generator bug). Full numbers: [results/README.md](results/README.md). Plan: [docs/PLAN.md](docs/PLAN.md). Study notes: [docs/LEARNING.md](docs/LEARNING.md).
+Status (Dec 20, 2026): complete. Phases 0-6 are merged; five experiments with 3 repeats each. Full numbers: [results/README.md](results/README.md). Plan: [docs/PLAN.md](docs/PLAN.md). Study notes: [docs/LEARNING.md](docs/LEARNING.md).
+
+At a glance (one laptop CPU, medians of 3 runs):
+- Batching with parallel batch workers raised DistilBERT peak throughput from 125 to 197 req/s; for ResNet-50, batching did not beat unbatched requests (28.9 vs 36.4 req/s).
+- Static INT8 cut ResNet-50 p95 latency 82% with no measurable top-1 loss on Imagenette.
+- At 2x overload, bounded queues kept DistilBERT p99 under 1 s (vs 11-12 s unbounded) at no throughput loss, in 12 of 12 runs without a crash. Getting a fair overload test took fixing two bugs in how the load generator paced requests.
 
 ![Grafana dashboard under load with a live model swap](docs/demo.gif)
 
