@@ -132,7 +132,8 @@ uv run python scripts/plot_results.py
 - The default queue of 64 is too deep for ResNet-50 on this CPU: at 2x load it got 12-16% 504s instead of 429s. `FERRY_MAX_QUEUE_SIZE_RESNET50=24` fixed that in Phase 3 (two runs, bursty load); not re-measured with spread-out arrivals.
 - One Uvicorn worker: swap state, the rate limiter and the queues live in one process. Next: several workers sharing a Redis queue behind a load balancer, autoscaling on queue length.
 - The public demo runs only while the laptop does, and the quick-tunnel URL changes per start.
-- DistilBERT dynamic INT8 makes 17 of 872 answers depend on batch-mates; ResNet INT8 accuracy was checked on 10 Imagenette classes only.
+- DistilBERT dynamic INT8 makes 17 of 872 answers depend on batch-mates (activation scales are computed per batch), and the cache keeps whichever answer came first. It is therefore not a default: the server starts on PyTorch fp32 unless `FERRY_BACKEND` says otherwise; use `onnx` (fp32) where answers must not depend on load. ResNet INT8 uses static scales (no batch effect) but its accuracy was checked on 10 Imagenette classes only.
+- After a live swap the old model is freed when the last batch or request holding it finishes, on whatever thread drops that reference, possibly the event loop (a pause of a few milliseconds per swap; not measured).
 
 ## Credits
 

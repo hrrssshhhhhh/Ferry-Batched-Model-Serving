@@ -182,6 +182,34 @@ def test_concurrent_swap_is_409_and_old_model_serves_while_loading():
         assert c.post("/predict/dummy", json={"text": 1}).json()["version"] == "dummy-v2"
 
 
+def test_cancelled_swap_keeps_the_guard_until_the_load_ends():
+    loading, release = threading.Event(), threading.Event()
+
+    class SlowLoad(Gated):
+        def load(self):
+            loading.set()
+            assert release.wait(5)
+
+    c, _ = client(build=lambda name, version: SlowLoad(f"dummy-{version}"))
+    # the admin router is included as a wrapper; its routes sit on original_router, without the /admin prefix
+    routes = [s for r in c.app.routes for s in [r, *getattr(getattr(r, "original_router", None), "routes", [])]]
+    activate = next(r.endpoint for r in routes if getattr(r, "path", "").endswith("/models/{name}/activate/{version}"))
+    with c:
+        request = c.portal.start_task_soon(activate, "dummy", "v2")
+        assert loading.wait(5)
+        request.cancel()  # e.g. shutdown cancels the handler while its thread is still loading
+        time.sleep(0.1)
+        loading.clear()
+        assert c.post("/admin/models/dummy/activate/v2", headers=AUTH).status_code == 409
+        assert not loading.is_set()  # no second load started
+        release.set()
+        for _ in range(50):  # the guard goes once the cancelled request's load thread ends
+            if (r := c.post("/admin/models/dummy/activate/v2", headers=AUTH)).status_code != 409:
+                break
+            time.sleep(0.1)
+        assert r.status_code == 200 and r.json()["active"] == "v2"
+
+
 def test_failed_load_keeps_old_model():
     c, _ = client()
     with c:

@@ -264,16 +264,28 @@ def create_app(models: dict[str, Model] | None = None, build=registry.build) -> 
         previous = app.state.active[name]
         if version != previous:
             loading.add(name)
+            load = None
             try:
                 new = build(name, version)
                 # Items already queued were preprocessed by the old object and will run on the new one.
                 if type(new).preprocess is not type(app.state.models[name]).preprocess:
                     raise RuntimeError("versions of one model must share preprocess")
-                await asyncio.to_thread(new.load)
+                load = asyncio.ensure_future(asyncio.to_thread(new.load))
+
+                def load_ended(f):
+                    # The guard lasts as long as the loading thread, not this request: a cancelled request must not
+                    # let a second swap start while the first load still runs. Reading the outcome keeps a failed
+                    # load after a cancelled request from being logged as "exception never retrieved".
+                    loading.discard(name)
+                    f.cancelled() or f.exception()
+
+                load.add_done_callback(load_ended)
+                await asyncio.shield(load)
             except Exception as e:
                 raise HTTPException(500, f"loading {name} {version} failed, {previous} still active: {e}") from None
             finally:
-                loading.discard(name)
+                if load is None:  # failed before the load started
+                    loading.discard(name)
             # No await from here to return: the switch is atomic on the event loop. The batcher reads its model once
             # per batch, so a running batch finishes on the old object; once that batch and the requests holding it
             # are done, nothing references the old model and it is freed.
