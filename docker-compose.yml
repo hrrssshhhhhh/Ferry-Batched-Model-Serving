@@ -49,7 +49,7 @@ services:
 
   grafana:
     image: grafana/grafana:13.4.0
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]  # host only, like api and prometheus: not reachable from the LAN
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
     volumes:
